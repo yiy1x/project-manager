@@ -176,6 +176,43 @@ class RouteFeedTests(unittest.TestCase):
             worker.join(timeout=2)
         self.assertFalse(worker.is_alive())
 
+    def test_resubscriber_receives_unchanged_connected_snapshot_and_close_wakes_waiter(self):
+        second_poll = threading.Event()
+        release_second = threading.Event()
+        calls = 0
+
+        def reader(after):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                second_poll.set()
+                release_second.wait(2)
+            return delta([route(1, done=False)], seq=1)
+
+        feed = RouteFeed(reader)
+        first = feed.subscribe()
+        worker = feed.thread
+        try:
+            self.assertFalse(first.get(timeout=2)["connected"])
+            connected = first.get(timeout=2)
+            self.assertTrue(connected["connected"])
+            self.assertTrue(second_poll.wait(2))
+            feed.unsubscribe(first)
+            second = feed.subscribe()
+            self.assertFalse(second.get(timeout=2)["connected"])
+            release_second.set()
+            recovered = second.get(timeout=2)
+            self.assertTrue(recovered["connected"])
+            self.assertEqual(len(recovered["routes"]), 1)
+            feed.close()
+            closed_notice = second.get(timeout=1)
+            self.assertFalse(closed_notice["connected"])
+        finally:
+            release_second.set()
+            feed.close()
+            worker.join(timeout=2)
+        self.assertFalse(worker.is_alive())
+
 
 if __name__ == "__main__":
     unittest.main()

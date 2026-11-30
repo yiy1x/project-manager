@@ -59,7 +59,7 @@ def allowed_sources():
     path = ROOT / "tracking.json"
     if not path.exists():
         raise ValueError("缺少跟进白名单，停止扫描")
-    configuration = json.loads(path.read_text())
+    configuration = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(configuration, dict) or configuration.get("mode") != "allowlist" or not isinstance(configuration.get("source_ids"), list) or not all(isinstance(identity, str) and identity for identity in configuration["source_ids"]):
         raise ValueError("跟进范围配置不合法，停止扫描")
     return set(configuration["source_ids"])
@@ -99,7 +99,10 @@ def refresh(force=False):
 
 def state():
     refresh()
-    analyses = json.loads((ROOT / "analysis.json").read_text())
+    analyses = json.loads((ROOT / "analysis.json").read_text(encoding="utf-8"))
+    allowed = allowed_sources()
+    automatic = auto_review.settings(ROOT)
+    auto_enabled = automatic["enabled"] and not DEMO
     with database() as connection:
         connection.execute("BEGIN")
         snapshot = json.loads(connection.execute("SELECT payload FROM snapshot WHERE id=1").fetchone()[0])
@@ -110,27 +113,24 @@ def state():
         auto_review.overlays(connection, analyses["tasks"])
         add_plans(ROOT, analyses["tasks"])
         history = load_history(ROOT, connection)
-        automatic = auto_review.settings(ROOT)
         revision = connection.execute("SELECT value FROM review_meta WHERE id='revision'").fetchone()[0]
         last_success = connection.execute("SELECT MAX(finished_at) FROM review_jobs WHERE status='completed'").fetchone()[0] or ""
-    allowed = allowed_sources()
-    if allowed is not None:
-        snapshot["entries"] = [entry for entry in snapshot["entries"] if entry["id"] in allowed]
-        snapshot["statistics"]["inventory_entries"] = len(snapshot["entries"])
-        snapshot["statistics"]["chat_entries"] = sum(entry["category"] == "聊天" for entry in snapshot["entries"])
+        if allowed is not None:
+            snapshot["entries"] = [entry for entry in snapshot["entries"] if entry["id"] in allowed]
+            snapshot["statistics"]["inventory_entries"] = len(snapshot["entries"])
+            snapshot["statistics"]["chat_entries"] = sum(entry["category"] == "聊天" for entry in snapshot["entries"])
+            for task in analyses["tasks"]:
+                task["source_ids"] = [identity for identity in task["source_ids"] if identity in allowed]
+            analyses["tasks"] = [task for task in analyses["tasks"] if task["source_ids"]]
+        entries = {entry["id"]: entry for entry in snapshot["entries"]}
         for task in analyses["tasks"]:
-            task["source_ids"] = [identity for identity in task["source_ids"] if identity in allowed]
-        analyses["tasks"] = [task for task in analyses["tasks"] if task["source_ids"]]
-    entries = {entry["id"]: entry for entry in snapshot["entries"]}
-    for task in analyses["tasks"]:
-        task["queue"] = queues.get(task["id"], "跟进中")
-        task["notes"] = [note for note in notes if note["task_id"] == task["id"]]
-        task["sources"] = [entries[identity] for identity in task["source_ids"] if identity in entries]
-        task["timeline"] = for_task(history, task)
-        task["needs_review"] = task["id"] != "manager" and any(entry.get("fingerprint") != baselines.get(entry["id"]) for entry in task["sources"])
-        with database() as connection:
-            task["auto_analysis"] = auto_review.review_state(connection, task, task["sources"], automatic["enabled"])
-    return {**snapshot, **analyses, "demo": DEMO, "auto_review": {"enabled": automatic["enabled"] and not DEMO, "revision": revision, "last_success_at": last_success, "checked_at": REVIEWER.last_checked_at if REVIEWER else "", "error": REVIEWER.error if REVIEWER else ""}, "token": TOKEN}
+            task["queue"] = queues.get(task["id"], "跟进中")
+            task["notes"] = [note for note in notes if note["task_id"] == task["id"]]
+            task["sources"] = [entries[identity] for identity in task["source_ids"] if identity in entries]
+            task["timeline"] = for_task(history, task)
+            task["needs_review"] = task["id"] != "manager" and any(entry.get("fingerprint") != baselines.get(entry["id"]) for entry in task["sources"])
+            task["auto_analysis"] = auto_review.review_state(connection, task, task["sources"], auto_enabled)
+    return {**snapshot, **analyses, "demo": DEMO, "auto_review": {"enabled": auto_enabled, "revision": revision, "last_success_at": last_success, "checked_at": REVIEWER.last_checked_at if REVIEWER else "", "error": REVIEWER.error if REVIEWER else ""}, "token": TOKEN}
 
 
 def export_bundle():
@@ -138,7 +138,7 @@ def export_bundle():
         refresh(True)
         data = state()
         data.pop("token", None)
-        (ROOT / "全量台账.json").write_text(json.dumps(data, ensure_ascii=False, indent=2))
+        (ROOT / "全量台账.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         export_report(data)
     FEED.notify()
 
@@ -148,10 +148,16 @@ def set_auto_review(enabled):
         raise ValueError("演示模式禁止模型调用；请使用独立的真实数据目录")
     options = auto_review.settings(ROOT)
     options["enabled"] = enabled
-    with tempfile.NamedTemporaryFile(mode="w", dir=ROOT, prefix=".analysis-settings-", delete=False) as stream:
-        json.dump(options, stream, ensure_ascii=False, indent=2)
-        temporary = Path(stream.name)
-    temporary.replace(ROOT / "analysis_settings.json")
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=ROOT, prefix=".analysis-settings-", delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(options, stream, ensure_ascii=False, indent=2)
+        temporary.replace(ROOT / "analysis_settings.json")
+    except Exception:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        raise
     with database() as connection:
         connection.execute("UPDATE review_meta SET value=value+1 WHERE id='revision'")
     if REVIEWER:
@@ -169,8 +175,9 @@ def export_report(data):
     lines.extend("- " + text for text in data["highlights"])
     lines.extend(["", "## 当前任务", "", "| 任务 | 优先级 | 实际阶段 | 下一步 |", "|---|---|---|---|"])
     for task in data["tasks"]:
+        cell = lambda text: str(text or "").replace("|", " / ").replace("\n", " ")
         next_summary = task.get("next_plan", {}).get("summary", "详见逐任务切回卡")
-        lines.append(f"| {task['name']} | {task['priority']} | {task['stage']} | {next_summary} |")
+        lines.append(f"| {cell(task['name'])} | {cell(task['priority'])} | {cell(task['stage'])} | {cell(next_summary)} |")
     lines.extend(["", "## 逐任务切回卡", ""])
     for task in data["tasks"]:
         lines.extend([f"### {task['name']}", "", f"- 归属：{task['project']}；队列：{task['queue']}；证据等级：{task['confidence']}", f"- 目标：{task['goal']}", f"- 当前进展：{task['progress']}"])
@@ -206,7 +213,11 @@ def export_report(data):
         lines.append(f"| {title} | {entry['category']} | `{entry['id']}` | {entry.get('route_evidence', '未确认')} |")
     analysis_mode = "2. 已开启自动分析：跟进中的聊天整轮结束后，后台调用现有Codex回读新增对话，更新进度与阶段时间线；总管自身和暂停/已完成任务不自动分析。" if data.get("auto_review", {}).get("enabled") else "2. 自动分析已暂停。可在页脚开启，或在总管聊天说“刷新总管”进行人工回读；只刷新网页不会生成语义分析。"
     lines.extend(["", "## 如何继续使用", "", discovery, analysis_mode, "3. 提醒可多条追加、置顶、标为已处理；只有用户结项后才进入已完成，可恢复。", "4. 状态检测不发模型请求；自动分析会产生真实模型调用，不给原聊天发送指令、不修改原项目或模型配置，也未安装开机自启。", "5. ChatGPT账号历史、其他设备、本机未留存的网关正文、MLP当前作业状态都不在本轮已确认覆盖范围。", ""])
-    (ROOT / "盘点报告.md").write_text("\n".join(lines))
+    (ROOT / "盘点报告.md").write_text("\n".join(lines), encoding="utf-8")
+
+
+class ManagerServer(ThreadingHTTPServer):
+    daemon_threads = True
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -256,7 +267,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send({"error": "请求来源校验失败"}, 403)
             return
         feed = FEED
-        channel = feed.subscribe()
+        try:
+            channel = feed.subscribe()
+        except RuntimeError as error:
+            self.send({"error": safe_text(error)}, 503)
+            return
         try:
             self.connection.settimeout(15)
             self.send_response(200)
@@ -272,6 +287,8 @@ class Handler(BaseHTTPRequestHandler):
                     snapshot = channel.get(timeout=10)
                 except queue.Empty:
                     snapshot = feed.current()
+                if feed.closed:
+                    break
                 result = current_activity(snapshot)
                 result["transport"] = "catboss-subscription"
                 with database() as connection:
@@ -402,11 +419,11 @@ def main():
     elif arguments.command == "export":
         data = state()
         data.pop("token", None)
-        (ROOT / "全量台账.json").write_text(json.dumps(data, ensure_ascii=False, indent=2))
+        (ROOT / "全量台账.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         export_report(data)
         print("已导出全量台账.json 和 盘点报告.md")
     else:
-        server = ThreadingHTTPServer(("127.0.0.1", arguments.port), Handler)
+        server = ManagerServer(("127.0.0.1", arguments.port), Handler)
         if not DEMO:
             REVIEWER = auto_review.ReviewService(ROOT, DATABASE, LOCK, FEED, on_update=export_bundle)
             REVIEWER.start()
@@ -439,7 +456,7 @@ def track_sources(identities):
     if set(identities) - entries.keys():
         raise ValueError("未找到这些本机聊天：" + "、".join(sorted(set(identities) - entries.keys())))
     with database() as connection:
-        known = json.loads((ROOT / "analysis.json").read_text())["tasks"]
+        known = json.loads((ROOT / "analysis.json").read_text(encoding="utf-8"))["tasks"]
         known.extend(json.loads(row[0]) for row in connection.execute("SELECT payload FROM custom_tasks"))
         for identity in dict.fromkeys(identities):
             if any(identity in task["source_ids"] for task in known):
@@ -448,10 +465,16 @@ def track_sources(identities):
             task = {"id": "manual:" + identity, "name": entry["title"], "project": "待分析", "source_ids": [identity], "priority": "P2", "stage": "已加入，等待分析", "confidence": "仅登记，尚未语义分析", "goal": "待回读确认目标", "progress": "已登记本机聊天，不代表完成分析。", "blocker": "尚未回读对话", "next": "手动回读，或在看板主动启用自动分析以跟进后续完成的轮次。", "evidence": ["按稳定来源 ID 登记"], "cautions": ["自动分析会把聊天文字发给现有 Codex 配置的模型服务。"]}
             connection.execute("INSERT INTO custom_tasks VALUES (?,?)", (task["id"], json.dumps(task, ensure_ascii=False)))
     configuration = {"mode": "allowlist", "source_ids": sorted(allowed_sources() | set(identities))}
-    with tempfile.NamedTemporaryFile(mode="w", dir=ROOT, prefix=".tracking-", delete=False) as stream:
-        json.dump(configuration, stream, ensure_ascii=False, indent=2)
-        temporary = Path(stream.name)
-    temporary.replace(ROOT / "tracking.json")
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=ROOT, prefix=".tracking-", delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(configuration, stream, ensure_ascii=False, indent=2)
+        temporary.replace(ROOT / "tracking.json")
+    except Exception:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        raise
 
 
 if __name__ == "__main__":

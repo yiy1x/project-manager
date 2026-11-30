@@ -33,7 +33,7 @@ def initialize_data(root, demo=False):
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     mode = {"mode": "demo" if demo else "local"}
     marker = root / "instance.json"
-    if marker.exists() and json.loads(marker.read_text()) != mode:
+    if marker.exists() and json.loads(marker.read_text(encoding="utf-8")) != mode:
         raise ValueError("演示和真实数据不能共用目录，请另选 --data-dir")
     if demo and not marker.exists() and any(root.iterdir()):
         raise ValueError("演示只能初始化空目录，不能覆盖已有数据")

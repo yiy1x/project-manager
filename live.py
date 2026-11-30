@@ -43,6 +43,7 @@ class RouteFeed:
         self.closed = False
         self.snapshot = disconnected("正在订阅猫老大")
         self.received_at = 0
+        self.generation = 0
 
     def subscribe(self):
         channel = queue.Queue(maxsize=32)
@@ -63,6 +64,7 @@ class RouteFeed:
             if not self.subscribers:
                 self.snapshot = disconnected("页面已离开，订阅暂停")
                 self.received_at = 0
+                self.generation += 1
             self.condition.notify_all()
 
     def current(self):
@@ -96,6 +98,7 @@ class RouteFeed:
     def run(self):
         state = RouteState()
         previous = None
+        broadcast_generation = None
         failures = 0
         while True:
             with self.condition:
@@ -113,9 +116,10 @@ class RouteFeed:
                 if self.closed or not self.subscribers:
                     self.thread = None
                     return
-                if signature != previous:
+                if signature != previous or broadcast_generation != self.generation:
                     self.publish(snapshot)
                     previous = signature
+                    broadcast_generation = self.generation
                 else:
                     self.snapshot = snapshot
                     self.received_at = time.monotonic()
@@ -130,6 +134,7 @@ class RouteFeed:
     def close(self):
         with self.condition:
             self.closed = True
+            self.broadcast(disconnected("状态服务已关闭"))
             self.condition.notify_all()
 
 

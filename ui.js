@@ -41,7 +41,33 @@ const element = (tag, text, className) => {
   if (className) node.className = className;
   return node;
 };
-const dateText = value => value ? new Date(value).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "未知";
+const validTime = value => {
+  if (!value) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? new Date(parsed) : null;
+};
+const dateText = value => {
+  const parsed = validTime(value);
+  return parsed ? parsed.toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "未知";
+};
+function bindDisclosure(node, key, preferences, desired) {
+  const target = Boolean(desired);
+  const changed = Boolean(node.open) !== target;
+  if (changed) {
+    node.dataset.pendingOpen = target ? "true" : "false";
+    node.open = target;
+  }
+  const mode = expandedView;
+  node.ontoggle = () => {
+    if (node.isConnected === false || mode !== expandedView) return;
+    if (node.dataset.pendingOpen === String(Boolean(node.open))) {
+      delete node.dataset.pendingOpen;
+      return;
+    }
+    delete node.dataset.pendingOpen;
+    preferences.set(key, node.open);
+  };
+}
 function disclosure(key, label, className = "", initiallyOpen = false) {
   const node = element("details", undefined, className);
   node.dataset.key = key;
@@ -56,8 +82,7 @@ function rememberDetails() {
 function applyDetailExpansion() {
   const preferences = expandedView ? expandedDetails : detailExpansion;
   for (const node of byId("detail").querySelectorAll("details")) {
-    node.open = Boolean(preferences.get(node.dataset.key) ?? (expandedView || node.dataset.defaultOpen === "true"));
-    node.ontoggle = () => { if (node.isConnected !== false) preferences.set(node.dataset.key, node.open); };
+    bindDisclosure(node, node.dataset.key, preferences, preferences.get(node.dataset.key) ?? (expandedView || node.dataset.defaultOpen === "true"));
   }
 }
 function rememberCatalog() {
@@ -67,18 +92,27 @@ function rememberCatalog() {
 function applyCatalogExpansion() {
   const preferences = expandedView ? expandedCatalog : catalogExpansion;
   for (const node of byId("claude-results").querySelectorAll("details")) {
-    node.open = preferences.get(node.dataset.key) ?? expandedView;
-    node.ontoggle = () => { if (node.isConnected !== false) preferences.set(node.dataset.key, node.open); };
+    bindDisclosure(node, node.dataset.key, preferences, preferences.get(node.dataset.key) ?? expandedView);
   }
 }
 function applyAuxiliaryExpansion() {
   const preferences = expandedView ? expandedAuxiliary : auxiliaryExpansion;
+  const forceSystemOpen = Boolean(data?.auto_review?.error || data?.errors?.length);
   for (const identity of auxiliaryPanels) {
     const node = byId(identity);
-    node.open = preferences.get(identity) ?? expandedView;
-    node.ontoggle = () => preferences.set(identity, node.open);
+    const desired = identity === "system-details" && forceSystemOpen ? true : (preferences.get(identity) ?? expandedView);
+    bindDisclosure(node, identity, preferences, desired);
   }
-  if (data?.auto_review?.error || data?.errors?.length) byId("system-details").open = true;
+}
+function leaveCatalog() {
+  if (!catalogVisible) return;
+  catalogSearch = byId("search").value;
+  byId("search").value = taskSearch;
+  ++catalogVersion;
+  window.clearTimeout(catalogTimer);
+  catalogTimer = null;
+  if (catalogController) { catalogController.abort(); catalogController = null; }
+  catalogVisible = false;
 }
 function importantPoints(points) {
   return points.some(point => /授权|隐私|阻塞|风险|安全|待决定|待定|许可/.test(point.label) || /授权|外发|凭据|禁止/.test(point.text));
@@ -119,7 +153,7 @@ function isRecord(value) {
 }
 function validState(result) {
   return isRecord(result) && Array.isArray(result.tasks) && Array.isArray(result.entries) && Array.isArray(result.errors) && typeof result.token === "string" &&
-    result.tasks.every(task => isRecord(task) && ["id", "name", "project", "queue"].every(key => typeof task[key] === "string") && ["source_ids", "sources", "notes", "evidence", "cautions"].every(key => Array.isArray(task[key]))) && result.entries.every(isRecord);
+    result.tasks.every(task => isRecord(task) && ["id", "name", "project", "queue"].every(key => typeof task[key] === "string") && ["source_ids", "sources", "notes", "evidence", "cautions"].every(key => Array.isArray(task[key])) && task.sources.every(isRecord) && task.notes.every(isRecord)) && result.entries.every(isRecord);
 }
 function validCatalog(result) {
   return isRecord(result) && Array.isArray(result.projects) && Array.isArray(result.errors) && result.projects.every(group =>
@@ -134,7 +168,7 @@ async function load() {
   try {
     const response = await fetch("/api/state", { signal: controller.signal });
     const result = await response.json();
-    if (!response.ok) throw new Error(result.error);
+    if (!response.ok) throw new Error((isRecord(result) && result.error) || ("HTTP " + response.status));
     if (version !== requestVersion) return false;
     if (!validState(result)) throw new Error("任务数据格式不兼容，保留原界面");
     data = result;
@@ -168,7 +202,7 @@ async function mutate(path, payload) {
     if (!response.ok) {
       rejected = true;
       if (response.status === 403) await load();
-      throw new Error(result.error);
+      throw new Error((isRecord(result) && result.error) || ("HTTP " + response.status));
     }
     saved = true;
     if (path === "/api/queue" && payload.queue === "跟进中" && startedNavigation === navigationKey()) restoredTask = { id: payload.task_id, navigation: startedNavigation };
@@ -197,7 +231,7 @@ function render() {
   byId("inventory").hidden = !inventoryVisible;
   byId("claude-catalog").hidden = !catalogVisible;
   byId("queues").hidden = inventoryVisible || catalogVisible;
-  if (expandedView) applyAuxiliaryExpansion();
+  applyAuxiliaryExpansion();
   if (!data) return;
   const search = (catalogVisible ? taskSearch : byId("search").value).trim().toLowerCase();
   const view = ManagerView.deriveView(data.tasks, { project, queue, search }, ManagerView.liveStatuses(activity, activityFailed));
@@ -208,7 +242,6 @@ function render() {
   byId("sync").title = `人工基线 ${data.analysis_date}；最近后台检测 ${dateText(data.auto_review?.checked_at)}。各任务已读位置独立记录，最近一次成功不代表全部同步。`;
   byId("scope").textContent = data.scope + (data.errors.length ? " 读取异常：" + data.errors.join("；") : "");
   byId("sync-overview").textContent = `${following} 项跟进 / ${data.tasks.length} 项任务${data.auto_review?.error || data.errors.length ? " · 同步异常，查看详情" : ""}`;
-  if (data.auto_review?.error || data.errors.length) byId("system-details").open = true;
   byId("count-scope").textContent = `${queue}${search.trim() ? " · 搜索结果" : ""}`;
   byId("count-scope").title = "进行中优先，其余按最近结束时间倒序；缺少结束时间时按最近记录。排序不改变跟进状态。";
   byId("refresh").disabled = mutating;
@@ -224,7 +257,7 @@ function render() {
     const button = element("button", name, project === name && !inventoryVisible && !catalogVisible ? "selected" : "");
     button.dataset.orderKey = name;
     button.append(element("small", String(view.projectCounts[name])));
-    button.onclick = () => { project = name; if (catalogVisible) { catalogSearch = byId("search").value; byId("search").value = taskSearch; } catalogVisible = false; inventoryVisible = false; render(); };
+    button.onclick = () => { project = name; leaveCatalog(); inventoryVisible = false; render(); };
     byId("projects").append(button);
   }
   if (catalogVisible) { renderActivity(); return; }
@@ -580,14 +613,16 @@ function renderTimeline(task) {
 function timelineNode(task, event) {
   const node = element("li", undefined, "timeline-node");
   const meta = element("div", undefined, "timeline-meta");
-  const time = element("time", event.precision === "day" ? `${event.occurred_at} · 日期补记` : new Date(event.occurred_at).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }));
-  time.setAttribute("datetime", event.occurred_at);
+  const occurred = typeof event.occurred_at === "string" ? event.occurred_at : "";
+  const parsed = validTime(occurred);
+  const time = element("time", event.precision === "day" ? (occurred ? `${occurred} · 日期补记` : "时间未知") : parsed ? parsed.toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }) : "时间未知");
+  time.setAttribute("datetime", occurred);
   meta.append(time, element("span", event.kind), element("span", event.focus || "未分类"));
   const heading = element("h4");
   heading.append(element("strong", event.summary || event.title));
   const entry = disclosure(task.id + ":event:" + event.id, "", "timeline-entry");
   const entrySummary = entry.querySelector("summary");
-  entrySummary.append(heading, element("span", event.occurred_at.slice(0, 10), "timeline-date"));
+  entrySummary.append(heading, element("span", occurred.slice(0, 10) || "时间未知", "timeline-date"));
   entry.append(meta);
   const points = event.points || [];
   if (points.length) {
@@ -680,7 +715,8 @@ function renderActivity() {
   for (const badge of document.querySelectorAll(".activity")) {
     const states = JSON.parse(badge.dataset.sources).map(identity => statuses[identity]).filter(Boolean);
     const order = ["running", "error", "paused", "unknown", "idle"];
-    states.sort((left, right) => order.indexOf(left.kind) - order.indexOf(right.kind));
+    const rank = kind => { const position = order.indexOf(kind); return position === -1 ? order.length : position; };
+    states.sort((left, right) => rank(left.kind) - rank(right.kind));
     const status = states[0];
     badge.textContent = activityFailed || !recent ? "状态不可用" : status?.label || "状态未知";
     badge.className = "activity " + (!activityFailed && recent ? status?.kind || "unknown" : "unknown");
@@ -704,7 +740,7 @@ function startActivity() {
       if (activityStream !== stream) return;
       try {
         const result = JSON.parse(event.data);
-        if (!isRecord(result) || !isRecord(result.statuses) || !Object.values(result.statuses).every(isRecord) || !Array.isArray(result.errors) || !Number.isFinite(Date.parse(result.checked_at)) || (result.live_requests != null && (!Array.isArray(result.live_requests) || !result.live_requests.every(isRecord)))) throw new Error("状态格式不兼容");
+        if (!isRecord(result) || !isRecord(result.statuses) || !Object.values(result.statuses).every(isRecord) || !Array.isArray(result.errors) || typeof result.checked_at !== "string" || !Number.isFinite(Date.parse(result.checked_at)) || (result.live_requests != null && (!Array.isArray(result.live_requests) || !result.live_requests.every(isRecord)))) throw new Error("状态格式不兼容");
         activity = result;
         activityFailed = false;
         activityReceivedAt = Date.now();
@@ -733,7 +769,7 @@ async function loadCatalog() {
   try {
     const response = await fetch("/api/claude-projects?q=" + encodeURIComponent(query), { signal: controller.signal });
     const result = await response.json();
-    if (!response.ok) throw new Error(result.error);
+    if (!response.ok) throw new Error((isRecord(result) && result.error) || ("HTTP " + response.status));
     if (version !== catalogVersion) return;
     if (!validCatalog(result)) throw new Error("检索数据格式不兼容");
     catalog = result;
@@ -796,7 +832,7 @@ for (const button of byId("queues").querySelectorAll("button")) button.onclick =
   queue = button.dataset.queue;
   render();
 };
-byId("inventory-button").onclick = () => { if (catalogVisible) byId("search").value = taskSearch; catalogVisible = false; inventoryVisible = !inventoryVisible; render(); };
+byId("inventory-button").onclick = () => { leaveCatalog(); inventoryVisible = !inventoryVisible; render(); };
 byId("claude-button").onclick = () => {
   if (!catalogVisible) { taskSearch = byId("search").value; byId("search").value = catalogSearch; }
   catalogVisible = true;
@@ -815,7 +851,11 @@ byId("display-mode").onclick = () => {
   rememberDetails();
   rememberCatalog();
   const preferences = expandedView ? expandedAuxiliary : auxiliaryExpansion;
-  for (const identity of auxiliaryPanels) preferences.set(identity, byId(identity).open);
+  const forceSystemOpen = Boolean(data?.auto_review?.error || data?.errors?.length);
+  for (const identity of auxiliaryPanels) {
+    if (identity === "system-details" && forceSystemOpen && byId(identity).open) continue;
+    preferences.set(identity, byId(identity).open);
+  }
   expandedView = !expandedView;
   try { window.localStorage?.setItem(displayPreference, expandedView ? "expanded" : "compact"); } catch (error) {}
   updateLayout();

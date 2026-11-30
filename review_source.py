@@ -16,10 +16,15 @@ def fingerprint(messages):
 
 
 def date_text(value):
+    if isinstance(value, bool):
+        return ""
     if isinstance(value, (int, float)):
         return datetime.fromtimestamp(value / 1000 if value > 100000000000 else value, TIMEZONE).isoformat(timespec="seconds")
-    if isinstance(value, str):
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(TIMEZONE).isoformat(timespec="seconds")
+    if isinstance(value, str) and value.strip():
+        try:
+            return datetime.fromisoformat(value.strip().replace("Z", "+00:00")).astimezone(TIMEZONE).isoformat(timespec="seconds")
+        except ValueError:
+            return ""
     return ""
 
 
@@ -100,10 +105,16 @@ def read_source(identity, home=None):
         if not isinstance(metadata, dict) or header.get("type") != "session_meta" or metadata.get("id", metadata.get("session_id")) != native_id:
             raise ValueError("聊天文件身份不匹配")
         created = datetime.fromisoformat(str(metadata.get("timestamp", header.get("timestamp"))).replace("Z", "+00:00")).timestamp()
-        replacement = created > (indexed.get("started_at") or 0)
-        completed_index = history.execute("SELECT * FROM thread_turns WHERE thread_id=? AND status='completed' ORDER BY rollout_ordinal DESC LIMIT 1", (native_id,)).fetchone()
+        header_ordinal = header.get("ordinal")
+        if type(header_ordinal) is not int or header_ordinal < 0:
+            raise ValueError("聊天轮次位置不合法")
+        indexed_ordinal = indexed.get("rollout_ordinal")
+        replacement = created > (indexed.get("started_at") or 0) or (type(indexed_ordinal) is int and indexed_ordinal < header_ordinal)
+        completed_index = history.execute("SELECT * FROM thread_turns WHERE thread_id=? AND status='completed' AND rollout_ordinal>=? ORDER BY rollout_ordinal DESC LIMIT 1", (native_id, header_ordinal)).fetchone()
+        if completed_index and (completed_index["started_at"] or 0) < created:
+            completed_index = None
         tail_start = dict(completed_index) if completed_index and not replacement else indexed
-        boundary = header.get("ordinal") if replacement else tail_start["rollout_ordinal"]
+        boundary = header_ordinal if replacement else tail_start["rollout_ordinal"]
         offset = 0 if replacement else tail_start.get("rollout_byte_offset", 0)
         if type(boundary) is not int or type(offset) is not int or boundary < 0 or not 0 <= offset <= content_size:
             raise ValueError("聊天轮次位置不合法")
@@ -118,7 +129,11 @@ def read_source(identity, home=None):
             text = message_text(item)
             if text.startswith("[external_agent_tool_") or text == "<EXTERNAL SESSION IMPORTED>":
                 continue
-            messages.append({"ordinal": row["rollout_ordinal"], "message_id": item.get("id", row["item_id"]), "role": "user" if item["type"] == "userMessage" else "assistant", "text": text, "phase": item.get("phase"), "occurred_at": date_text(row["created_at_ms"]), "turn_id": row["turn_id"], "record_path": ""})
+            role_raw = item.get("type") or row["item_type"]
+            if role_raw not in ("userMessage", "agentMessage", "UserMessage", "AgentMessage"):
+                raise ValueError("聊天索引消息类型不合法")
+            message_id = item.get("id") or row["item_id"] or f"ordinal:{row['rollout_ordinal']}"
+            messages.append({"ordinal": row["rollout_ordinal"], "message_id": str(message_id), "role": "user" if role_raw.lower() == "usermessage" else "assistant", "text": text, "phase": item.get("phase"), "occurred_at": date_text(row["created_at_ms"]), "turn_id": row["turn_id"], "record_path": ""})
         prefix_count = len(messages)
         messages.extend(tail)
         if not actual or not actual.get("turn_id"):

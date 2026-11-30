@@ -25,13 +25,17 @@ LIMITS = {"goal": 500, "stage": 60, "progress": 2400, "blocker": 1000, "next": 1
 DEFAULTS = {"enabled": False, "poll_seconds": 2, "settle_seconds": 3, "timeout_seconds": 600, "max_attempts": 3, "retry_seconds": 20, "max_input_chars": 180000}
 
 
+class SupersededReview(Exception):
+    pass
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
 def settings(root):
     path = root / "analysis_settings.json"
-    configured = json.loads(path.read_text()) if path.exists() else {}
+    configured = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     if not isinstance(configured, dict):
         raise ValueError("自动分析配置必须是JSON对象")
     options = {**DEFAULTS, **configured}
@@ -61,7 +65,8 @@ def review_state(connection, task, entries, enabled):
     cursors = [json.loads(row[0]) for row in connection.execute("SELECT payload FROM review_cursors WHERE task_id=?", (task["id"],))]
     jobs = [dict(row) for row in connection.execute("SELECT status,error,available_at FROM review_jobs WHERE task_id=? AND status IN ('queued','running','retry','failed') ORDER BY created_at DESC", (task["id"],))]
     through = max((cursor["reviewed_at"] for cursor in cursors), default="")
-    state = "off" if not enabled else "paused" if task.get("queue") != "跟进中" or task["id"] == "manager" else "waiting" if task.get("needs_review") else "current"
+    supports_auto = any(identity.startswith("codex:") for identity in task.get("source_ids", []))
+    state = "off" if not enabled else "paused" if task.get("queue") != "跟进中" or task["id"] == "manager" or not supports_auto else "waiting" if task.get("needs_review") else "current"
     if enabled and state != "paused" and jobs:
         priority = {"running": 0, "retry": 1, "queued": 2, "failed": 3}
         state = min(jobs, key=lambda job: priority[job["status"]])["status"]
@@ -149,10 +154,10 @@ class CodexRunner:
         runs.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="run-", dir=runs) as directory:
             output = Path(directory) / "result.json"
-            schema = json.loads((ASSETS / "review_schema.json").read_text())
+            schema = json.loads((ASSETS / "review_schema.json").read_text(encoding="utf-8"))
             schema["properties"]["events"]["items"]["properties"]["evidence_ids"]["items"]["enum"] = list(references)
             schema_path = Path(directory) / "schema.json"
-            schema_path.write_text(json.dumps(schema, ensure_ascii=False))
+            schema_path.write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
             command = [binary, "exec", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "--color", "never", "--json", "--output-schema", str(schema_path), "--output-last-message", str(output), "-C", directory, "-c", 'approval_policy="never"', "-c", 'web_search="disabled"', "-c", "mcp_servers={}", "-c", "plugins={}"]
             for feature in ("shell_tool", "unified_exec", "multi_agent", "apps", "browser_use", "computer_use", "hooks", "workspace_dependencies", "view_image", "sleep_tool", "tool_suggest"):
                 command.extend(["--disable", feature])
@@ -179,11 +184,11 @@ class CodexRunner:
                     event = json.loads(line)
                 except ValueError:
                     continue
-                if event.get("item", {}).get("type") in ("command_execution", "mcp_tool_call", "web_search", "file_change"):
+                if isinstance(event, dict) and isinstance(event.get("item"), dict) and event["item"].get("type") in ("command_execution", "mcp_tool_call", "web_search", "file_change"):
                     raise ValueError("回读器调用了未授权的工具，结果没有写入")
             if output.stat().st_size > 50000:
                 raise ValueError("模型分析结果过大")
-            result = json.loads(output.read_text())
+            result = json.loads(output.read_text(encoding="utf-8"))
             if isinstance(result, dict) and isinstance(result.get("events"), list):
                 for event in result["events"]:
                     if isinstance(event, dict) and isinstance(event.get("evidence_ids"), list):
@@ -225,11 +230,11 @@ class ReviewService:
             connection.close()
 
     def tasks(self, connection):
-        configuration = json.loads((self.root / "tracking.json").read_text())
+        configuration = json.loads((self.root / "tracking.json").read_text(encoding="utf-8"))
         if configuration.get("mode") != "allowlist" or not isinstance(configuration.get("source_ids"), list) or not all(isinstance(identity, str) and identity for identity in configuration["source_ids"]):
             raise ValueError("自动分析需要明确的跟进白名单")
         allowed = set(configuration["source_ids"])
-        tasks = json.loads((self.root / "analysis.json").read_text())["tasks"]
+        tasks = json.loads((self.root / "analysis.json").read_text(encoding="utf-8"))["tasks"]
         tasks.extend(json.loads(row[0]) for row in connection.execute("SELECT payload FROM custom_tasks"))
         queues = {row[0]: row[1] for row in connection.execute("SELECT id,queue FROM tasks")}
         return [task for task in tasks if task["id"] != "manager" and queues.get(task["id"], "跟进中") == "跟进中" and any(identity in allowed for identity in task["source_ids"])], allowed
@@ -239,7 +244,7 @@ class ReviewService:
         count = len(source["messages"]) if baseline and baseline[0] == source["fingerprint"] else 0
         if not count:
             timeline = self.root / "timeline.json"
-            events = json.loads(timeline.read_text())["events"] if timeline.exists() else []
+            events = json.loads(timeline.read_text(encoding="utf-8"))["events"] if timeline.exists() else []
             references = [reference for event in events if event["task_id"] == task["id"] for reference in event.get("evidence", []) if reference["source_id"] == source["source_id"]]
             for reference in references:
                 for position, message in enumerate(source["messages"]):
@@ -263,7 +268,7 @@ class ReviewService:
         errors = []
         for task in tasks:
             for identity in task["source_ids"]:
-                if identity not in allowed:
+                if identity not in allowed or not identity.startswith("codex:"):
                     continue
                 try:
                     current = self.reader(identity)
@@ -286,10 +291,10 @@ class ReviewService:
                         recent = sorted((event for event in load_history(self.root, connection) if event["task_id"] == task["id"] and event["kind"] in KINDS), key=lambda event: (event.get("occurred_at", ""), event.get("recorded_at", "")))
                         packet = {"task": {key: safe_text(effective[key]) for key in ("id", "name", *FIELDS)}, "existing_timeline": [{"summary": event.get("summary") or event.get("title", ""), "kind": event["kind"], "focus": event.get("focus", ""), "points": event.get("points") or short_points(event.get("detail", ""))} for event in recent[-16:]], "context": model_messages(source["messages"][max(0, count - 2):count]), "increment": model_messages(increment)}
                         payload = {"packet": packet, "messages": [{**message, "text": safe_text(message["text"])} for message in increment], "count": len(source["messages"]), "fingerprint": source["fingerprint"], "reviewed_at": source["messages"][-1]["occurred_at"], "manual_fingerprint": digest(task), "source_id": identity}
-                        identity_key = digest([task["id"], identity, source["turn_key"]])
+                        identity_key = digest([task["id"], identity, source["turn_key"] or source["fingerprint"]])
                         connection.execute("UPDATE review_jobs SET status='superseded' WHERE task_id=? AND source_id=? AND status IN ('queued','retry','failed') AND id<>?", (task["id"], identity, identity_key))
                         existing = connection.execute("SELECT status,payload FROM review_jobs WHERE id=?", (identity_key,)).fetchone()
-                        if existing and (existing["status"] == "superseded" or existing["status"] in ("queued", "retry", "failed") and any(json.loads(existing["payload"]).get(key) != payload[key] for key in ("fingerprint", "manual_fingerprint"))):
+                        if existing and (existing["status"] == "superseded" or existing["status"] in ("queued", "retry", "failed", "completed") and any(json.loads(existing["payload"]).get(key) != payload[key] for key in ("fingerprint", "manual_fingerprint"))):
                             connection.execute("UPDATE review_jobs SET status='queued',attempts=0,error=NULL,available_at=?,payload=? WHERE id=?", (time.time() + options["settle_seconds"], json.dumps(payload, ensure_ascii=False), identity_key))
                         elif not existing:
                             connection.execute("INSERT INTO review_jobs(id,task_id,source_id,turn_key,status,available_at,created_at,payload) VALUES (?,?,?,?,'queued',?,?,?)", (identity_key, task["id"], identity, source["turn_key"], time.time() + options["settle_seconds"], now(), json.dumps(payload, ensure_ascii=False)))
@@ -346,10 +351,27 @@ class ReviewService:
                     return True
             result = validate_result(self.runner(packet, options), [message for message in payload["messages"] if message["message_id"] in supplied])
             self.apply(job, payload, result)
+        except SupersededReview:
+            with self.lock, self.connect() as connection:
+                connection.execute("UPDATE review_jobs SET status='superseded',error=NULL WHERE id=? AND status<>'completed'", (job["id"],))
+                connection.execute("UPDATE review_meta SET value=value+1 WHERE id='revision'")
+            self.notify()
+            return True
         except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
             attempts = job["attempts"] + 1
             with self.lock, self.connect() as connection:
-                connection.execute("UPDATE review_jobs SET status=?,error=?,available_at=? WHERE id=? AND status<>'completed'", ("failed" if attempts >= options["max_attempts"] else "retry", safe_text(error)[:1200], time.time() + options["retry_seconds"] * 2 ** (attempts - 1), job["id"]))
+                still_valid = False
+                try:
+                    if settings(self.root)["enabled"]:
+                        active_tasks, active_allowed = self.tasks(connection)
+                        active_task = next((item for item in active_tasks if item["id"] == job["task_id"]), None)
+                        still_valid = bool(active_task and job["source_id"] in active_allowed and job["source_id"] in active_task["source_ids"] and digest(active_task) == payload["manual_fingerprint"])
+                except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+                    still_valid = True
+                if not still_valid:
+                    connection.execute("UPDATE review_jobs SET status='superseded',error=NULL WHERE id=? AND status<>'completed'", (job["id"],))
+                else:
+                    connection.execute("UPDATE review_jobs SET status=?,error=?,available_at=? WHERE id=? AND status<>'completed'", ("failed" if attempts >= options["max_attempts"] else "retry", safe_text(error)[:1200], time.time() + options["retry_seconds"] * 2 ** (attempts - 1), job["id"]))
                 connection.execute("UPDATE review_meta SET value=value+1 WHERE id='revision'")
             self.notify()
             return True
@@ -369,11 +391,11 @@ class ReviewService:
         with self.lock, self.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if not settings(self.root)["enabled"]:
-                raise ValueError("自动分析已关闭，结果未写入")
+                raise SupersededReview("自动分析已关闭，结果未写入")
             tasks, allowed = self.tasks(connection)
             task = next((task for task in tasks if task["id"] == job["task_id"]), None)
-            if not task or job["source_id"] not in allowed or digest(task) != payload["manual_fingerprint"]:
-                raise ValueError("任务范围或人工分析已改变，结果未写入")
+            if not task or job["source_id"] not in allowed or job["source_id"] not in task["source_ids"] or digest(task) != payload["manual_fingerprint"]:
+                raise SupersededReview("任务范围或人工分析已改变，结果未写入")
             fields = {key: result[key] for key in FIELDS}
             fields["next_plan"] = result["next_plan"]
             fields["confirmation_plan"] = result["confirmation_plan"]
@@ -382,7 +404,7 @@ class ReviewService:
             references = {message["message_id"]: message for message in payload["messages"]}
             for position, event in enumerate(result["events"]):
                 evidence = [references[identity] for identity in event["evidence_ids"]]
-                event_id = "auto:" + job["id"] + ":" + str(position)
+                event_id = "auto:" + job["id"] + ":" + payload["fingerprint"][:12] + ":" + str(position)
                 record = {key: event[key] for key in ("summary", "kind", "focus", "detail", "points")}
                 record.update(id=event_id, task_id=job["task_id"], title=event["summary"], occurred_at=max(message["occurred_at"] for message in evidence), recorded_at=now(), precision="second", origin="auto", evidence=[{"source_id": job["source_id"], "ordinal": message["ordinal"], "record_path": message["record_path"], "text": "自动回读的" + ("用户要求：" if message["role"] == "user" else "助手回报：") + safe_text(message["text"])[:240]} for message in evidence])
                 connection.execute("INSERT OR IGNORE INTO review_events VALUES (?,?,?)", (event_id, job["task_id"], json.dumps(record, ensure_ascii=False)))

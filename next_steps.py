@@ -30,7 +30,7 @@ def validate_plan(plan, label="下一步", minimum_points=1):
 def add_plans(root, tasks):
     for filename, field, output, label, minimum in (("next_steps.json", "next", "next_plan", "下一步", 1), ("confirmations.json", "blocker", "confirmation_plan", "待确认", 0)):
         path = root / filename
-        presets = json.loads(path.read_text()).get("tasks", {}) if path.exists() else {}
+        presets = json.loads(path.read_text(encoding="utf-8")).get("tasks", {}) if path.exists() else {}
         for task in tasks:
             plan = task.pop(output, None)
             preset = presets.get(task["id"], {})

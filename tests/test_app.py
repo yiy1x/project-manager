@@ -430,6 +430,18 @@ class ManagerTests(unittest.TestCase):
                 self.assertEqual(self.request("/api/activity/events", headers=headers)[0], 403)
             feed.subscribe.assert_not_called()
 
+    def test_closed_feed_returns_503_and_export_escapes_table_pipes(self):
+        import live
+        closed_feed = live.RouteFeed(lambda after: live.disconnected("off"))
+        closed_feed.close()
+        with patch.object(app, "FEED", closed_feed):
+            self.assertEqual(self.request("/api/activity/events")[0], 503)
+        data = app.state()
+        data["tasks"][0]["name"] = "任务A|B\n第二行"
+        app.export_report(data)
+        report = (self.root / "盘点报告.md").read_text(encoding="utf-8")
+        self.assertIn("| 任务A / B 第二行 |", report)
+
 
 class SourceTests(unittest.TestCase):
     def test_unavailable_sources_have_complete_statistics(self):
@@ -484,6 +496,41 @@ class SourceTests(unittest.TestCase):
             self.assertEqual(entry["message_count"], 2)
             self.assertEqual(entry["latest_response"], "visible answer")
             self.assertNotIn("excluded-sidechain", json.dumps(snapshot))
+
+    def test_corrupt_route_gzip_and_broken_codex_thread_do_not_abort_collection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            routing = home / ".config/catboss/routing"
+            routing.mkdir(parents=True)
+            (routing / "bad.jsonl.gz").write_bytes(b"\x1f\x8b\x08\x00broken-gzip")
+            (routing / "bad-utf8.jsonl").write_bytes(b"\xff\xfe\x00\x00")
+            codex = home / ".codex"
+            codex.mkdir(parents=True)
+            with sqlite3.connect(codex / "state_5.sqlite") as connection:
+                connection.execute("CREATE TABLE threads(id TEXT,name TEXT,title TEXT,cwd TEXT,source TEXT,model_provider TEXT,updated_at INTEGER,archived INTEGER,rollout_path TEXT)")
+                connection.execute("INSERT INTO threads VALUES ('bad','','','','','catboss',NULL,0,'')")
+                connection.execute("INSERT INTO threads VALUES ('overflow','','','','','catboss',?,0,'')", (1e20,))
+                connection.execute("INSERT INTO threads VALUES ('good','','','','','catboss',1794535800,0,'')")
+            with sqlite3.connect(codex / "thread_history_1.sqlite") as connection:
+                connection.execute("CREATE TABLE thread_turns(thread_id TEXT,status TEXT,started_at INTEGER,completed_at INTEGER,rollout_ordinal INTEGER)")
+                connection.execute("CREATE TABLE thread_items(thread_id TEXT,item_type TEXT,item_json TEXT,rollout_ordinal INTEGER)")
+                connection.execute("INSERT INTO thread_items VALUES ('bad','userMessage','not-json',1)")
+                connection.execute("INSERT INTO thread_items VALUES ('good','userMessage',?,1)", (json.dumps({"content": [{"type": "text", "text": "\n\n第一行标题"}]}),))
+            claude = home / ".claude/projects/example/s1.jsonl"
+            claude.parent.mkdir(parents=True)
+            claude.write_text("\n".join([
+                json.dumps({"type": "user", "cwd": "/work/real", "message": {"content": "\n\nClaude 标题"}}),
+                json.dumps({"type": "assistant", "cwd": None, "message": {"content": "回复"}}),
+            ]), encoding="utf-8")
+            snapshot = sources.collect(home=home)
+            by_id = {item["id"]: item for item in snapshot["entries"]}
+            self.assertIn("codex:good", by_id)
+            self.assertEqual(by_id["codex:good"]["title"], "第一行标题")
+            self.assertEqual(by_id["claude:s1"]["cwd"], "/work/real")
+            self.assertEqual(by_id["claude:s1"]["title"], "Claude 标题")
+            self.assertTrue(any("路由记录读取失败" in err for err in snapshot["errors"]))
+            self.assertTrue(any("codex:bad" in err for err in snapshot["errors"]))
+            self.assertTrue(any("codex:overflow" in err for err in snapshot["errors"]))
 
 
 if __name__ == "__main__":

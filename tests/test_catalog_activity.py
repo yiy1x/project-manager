@@ -153,6 +153,46 @@ class ActivityTests(unittest.TestCase):
             self.assertEqual(status["completed_at"], event_time(clock - 30))
             self.assertNotEqual(status["completed_at"], gateway["observed_at"])
 
+    def test_catalog_leading_newline_title_and_prefix_cache_isolation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            home_a = base / "home"
+            home_b = base / "home-other"
+            file_a = home_a / ".claude/projects/p/a.jsonl"
+            file_b = home_b / ".claude/projects/p/b.jsonl"
+            file_a.parent.mkdir(parents=True)
+            file_b.parent.mkdir(parents=True)
+            file_a.write_text(json.dumps({"type": "user", "cwd": "/work/a", "message": {"content": "\n\n真正标题"}}) + "\n", encoding="utf-8")
+            file_b.write_text(json.dumps({"type": "user", "cwd": "/work/b", "message": {"content": "另一目录"}}) + "\n", encoding="utf-8")
+            result_a = search_projects("", home_a)
+            result_b = search_projects("", home_b)
+            self.assertEqual(result_a["projects"][0]["sessions"][0]["title"], "真正标题")
+            self.assertEqual(result_b["projects"][0]["sessions"][0]["title"], "另一目录")
+            resolved_b = str(file_b.resolve())
+            self.assertIn(resolved_b, CACHE)
+            search_projects("", home_a)
+            self.assertIn(resolved_b, CACHE)
+
+    def test_read_activity_tolerates_null_updated_at(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            (home / ".codex").mkdir()
+            with sqlite3.connect(home / ".codex/state_5.sqlite") as connection:
+                connection.execute("CREATE TABLE threads (id TEXT, updated_at INTEGER, rollout_path TEXT)")
+                connection.execute("INSERT INTO threads VALUES ('tracked',NULL,NULL)")
+                connection.execute("INSERT INTO threads VALUES ('overflow',?,NULL)", (1e20,))
+                connection.execute("INSERT INTO threads VALUES ('millis',?,NULL)", (1794535800000,))
+                connection.execute("INSERT INTO threads VALUES ('healthy',?,NULL)", (1794535800,))
+            with sqlite3.connect(home / ".codex/thread_history_1.sqlite") as connection:
+                connection.execute("CREATE TABLE thread_turns (thread_id TEXT, status TEXT, started_at INTEGER, completed_at INTEGER, rollout_ordinal INTEGER)")
+                connection.execute("INSERT INTO thread_turns VALUES ('tracked','completed',NULL,NULL,1)")
+                connection.execute("INSERT INTO thread_turns VALUES ('healthy','completed',NULL,NULL,1)")
+            result = read_activity(["codex:overflow", "codex:millis", "codex:tracked", "codex:healthy"], home, {"connected": False, "checked_at": datetime.now(timezone.utc).isoformat(), "routes": [], "error": "off"})
+            self.assertEqual(result["statuses"]["codex:tracked"]["kind"], "idle")
+            self.assertEqual(result["statuses"]["codex:healthy"]["kind"], "idle")
+            self.assertTrue(any("codex:overflow" in error for error in result["errors"]))
+            self.assertTrue(any("codex:millis" in error for error in result["errors"]))
+
 
 if __name__ == "__main__":
     unittest.main()

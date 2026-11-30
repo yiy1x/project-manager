@@ -1287,3 +1287,60 @@ test("非法状态载荷清掉旧进行态而不是抛出异常，下一事件�
     assert.match(page.node("activity-sync").textContent,/实时订阅/);
   }
 });
+
+test("未知状态类型不压过进行中，空时间戳不显示Invalid Date", async () => {
+  const page = harness({});
+  const input = snapshot();
+  input.tasks[0].source_ids = ["codex:one", "codex:two"];
+  input.tasks[0].timeline = [{ id: "e1", task_id: "manager", occurred_at: "", recorded_at: "2026-11-30T10:00:00+08:00", precision: "second", kind: "实现", focus: "测试", summary: "缺少时间", detail: "详情", origin: "auto", evidence: [] }];
+  page.requests[0].respond(input);
+  await settle();
+  page.streams[0].emit(liveResult({ statuses: { "codex:one": { kind: "unexpected", label: "异常标签", basis: "未知" }, "codex:two": { kind: "running", label: "模型请求中", basis: "猫老大" } } }));
+  const badge = page.node("task-list").querySelector(".activity");
+  assert.equal(badge.textContent, "模型请求中");
+  assert.match(badge.className, /running/);
+  assert.doesNotMatch(page.node("detail").textContent, /Invalid Date/);
+  assert.match(page.node("detail").textContent, /时间未知/);
+});
+
+test("切到已关联聊天保留Claude搜索词并取消在途防抖检索", async () => {
+  const page = await ready();
+  page.node("search").value = "task-keyword";
+  page.node("search").oninput();
+  page.node("claude-button").onclick();
+  page.requests[1].respond(catalogResult());
+  await settle();
+  page.node("search").value = "claude-keyword";
+  page.node("search").oninput();
+  assert.equal(page.timers.size, 1);
+  const beforeLeave = page.requests.length;
+  page.node("inventory-button").onclick();
+  assert.equal(page.node("search").value, "task-keyword");
+  assert.equal(page.timers.size, 0);
+  for (const callback of [...page.timers.values()]) callback();
+  assert.equal(page.requests.length, beforeLeave);
+  page.node("claude-button").onclick();
+  assert.equal(page.node("search").value, "claude-keyword");
+});
+
+test("报错强制展开system-details在双render异步toggle与切模式后不污染精简偏好", async () => {
+  const page = harness({ storage: { "manager-display-mode-v2": "compact" } });
+  page.requests[0].respond(snapshot());
+  await settle();
+  const system = page.node("system-details");
+  assert.equal(system.open, false);
+  const withError = { ...snapshot(), errors: ["来源读取异常"] };
+  const first = page.context.load();
+  page.requests[1].respond(withError);
+  await first;
+  page.context.render();
+  assert.equal(system.open, true);
+  system.ontoggle();
+  page.node("display-mode").onclick();
+  assert.equal(system.open, true);
+  const recovered = page.context.load();
+  page.requests[2].respond(snapshot());
+  await recovered;
+  page.node("display-mode").onclick();
+  assert.equal(system.open, false);
+});

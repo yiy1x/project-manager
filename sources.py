@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import zlib
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -81,7 +82,8 @@ def add_dialogue(entry, messages):
     entry["recent_requests"] = [safe_text(message["text"])[:260] for message in user[-6:]]
     entry["fingerprint"] = hashlib.sha256(json.dumps(messages, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     if not entry.get("title"):
-        entry["title"] = safe_text(user[0]["text"]).splitlines()[0][:90] if user else "无正文会话"
+        first_line = safe_text(user[0]["text"]).strip().splitlines()[0][:90] if user and user[0]["text"].strip() else ""
+        entry["title"] = first_line or "无正文会话"
 
 
 def collect(home=None, allowed_ids=None):
@@ -96,7 +98,7 @@ def collect(home=None, allowed_ids=None):
     for path in sorted((home / ".config/catboss/routing").glob("*.jsonl*")):
         try:
             routes.extend(route for route in json_lines(path) if allowed_ids is None or f"{route.get('agent')}:{route.get('session')}" in allowed_ids)
-        except (OSError, EOFError) as error:
+        except (OSError, EOFError, zlib.error, UnicodeDecodeError) as error:
             errors.append(f"路由记录读取失败：{path.name}：{error}")
     for route in routes:
         if not isinstance(route.get("agent", "unknown"), str) or route.get("session") is not None and not isinstance(route.get("session"), str):
@@ -109,7 +111,7 @@ def collect(home=None, allowed_ids=None):
     import_path = home / ".codex/external_agent_session_imports.json"
     imported = {}
     try:
-        imports = json.loads(import_path.read_text()).get("records", []) if import_path.exists() else []
+        imports = json.loads(import_path.read_text(encoding="utf-8")).get("records", []) if import_path.exists() else []
         if not isinstance(imports, list):
             raise ValueError("导入映射 records 必须是列表")
         for record in imports:
@@ -132,41 +134,49 @@ def collect(home=None, allowed_ids=None):
         statistics["codex_threads"] = len(rows)
         for row in rows:
             identity = "codex:" + row["id"]
-            internal = '"subagent"' in (row["source"] or "") or row["source"] == "guardian"
-            entry = {"id": identity, "native_id": row["id"], "source": "Codex", "title": safe_text(row["name"] or row["title"]), "cwd": row["cwd"], "category": "系统/子代理" if internal else "聊天", "updated": datetime.fromtimestamp(row["updated_at"], TIMEZONE).isoformat(), "archived": bool(row["archived"]), "path": row["rollout_path"], "link": f"codex://threads/{row['id']}", "route_evidence": "索引声明 catboss；历史调用未全部留存", "aliases": [], "coverage": "本机保存的用户与助手文字；不含完整工具输出"}
-            if row["id"] in imported_reverse:
-                entry["aliases"] = ["claude:" + imported_reverse[row["id"]]]
-                entry["route_evidence"] = "Claude 历史导入副本，不能据此证明原调用走猫老大"
-            messages = []
-            turn = history.execute("SELECT status,started_at,completed_at FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 1", (row["id"],)).fetchone()
-            replacement = None
-            if not internal:
-                try:
-                    replacement = replacement_segment(row["rollout_path"], row["id"], turn)
-                except (OSError, ValueError, TypeError) as error:
-                    errors.append(f"Codex 当前记录读取失败：{identity}：{safe_text(error)}")
-                    entry["source_stale"] = True
-                    turn = None
-            if not internal:
-                for message_row in history.execute("SELECT item_json,rollout_ordinal FROM thread_items WHERE thread_id=? AND item_type IN ('userMessage','agentMessage') ORDER BY rollout_ordinal", (row["id"],)):
-                    if replacement is not None and message_row["rollout_ordinal"] >= replacement["boundary"]:
-                        continue
-                    message = json.loads(message_row["item_json"])
-                    if not isinstance(message, dict):
-                        raise ValueError("聊天索引消息格式不合法")
-                    text = message_text(message)
-                    if text.startswith("[external_agent_tool_") or text == "<EXTERNAL SESSION IMPORTED>":
-                        continue
-                    messages.append({"role": "user" if message["type"] == "userMessage" else "assistant", "text": text})
-            if replacement is not None:
-                messages.extend(replacement["messages"])
-                turn = replacement["turn"]
-                entry["coverage"] = "本机历史前缀＋当前续聊记录；旧索引落后，按当前记录替换重叠段；不含完整工具输出"
-            entry["saved_turn_status"] = dict(turn) if turn else {}
-            entry["runtime"] = "未核验即时状态；保存轮次：" + (turn["status"] if turn else "未知")
-            add_dialogue(entry, messages)
-            entries[identity] = entry
-    except (OSError, sqlite3.Error, ValueError) as error:
+            try:
+                internal = '"subagent"' in (row["source"] or "") or row["source"] == "guardian"
+                updated_at = row["updated_at"]
+                updated = datetime.fromtimestamp(updated_at, TIMEZONE).isoformat() if isinstance(updated_at, (int, float)) and not isinstance(updated_at, bool) else ""
+                entry = {"id": identity, "native_id": row["id"], "source": "Codex", "title": safe_text(row["name"] or row["title"]), "cwd": row["cwd"], "category": "系统/子代理" if internal else "聊天", "updated": updated, "archived": bool(row["archived"]), "path": row["rollout_path"], "link": f"codex://threads/{row['id']}", "route_evidence": "索引声明 catboss；历史调用未全部留存", "aliases": [], "coverage": "本机保存的用户与助手文字；不含完整工具输出"}
+                if row["id"] in imported_reverse:
+                    entry["aliases"] = ["claude:" + imported_reverse[row["id"]]]
+                    entry["route_evidence"] = "Claude 历史导入副本，不能据此证明原调用走猫老大"
+                messages = []
+                turn = history.execute("SELECT status,started_at,completed_at FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 1", (row["id"],)).fetchone()
+                replacement = None
+                if not internal:
+                    try:
+                        replacement = replacement_segment(row["rollout_path"], row["id"], turn)
+                    except (OSError, ValueError, TypeError) as error:
+                        errors.append(f"Codex 当前记录读取失败：{identity}：{safe_text(error)}")
+                        entry["source_stale"] = True
+                        turn = None
+                if not internal:
+                    for message_row in history.execute("SELECT item_json,rollout_ordinal,item_type FROM thread_items WHERE thread_id=? AND item_type IN ('userMessage','agentMessage') ORDER BY rollout_ordinal", (row["id"],)):
+                        if replacement is not None and message_row["rollout_ordinal"] >= replacement["boundary"]:
+                            continue
+                        message = json.loads(message_row["item_json"])
+                        if not isinstance(message, dict):
+                            raise ValueError("聊天索引消息格式不合法")
+                        text = message_text(message)
+                        if text.startswith("[external_agent_tool_") or text == "<EXTERNAL SESSION IMPORTED>":
+                            continue
+                        role_raw = message.get("type") or message_row["item_type"]
+                        if role_raw not in ("userMessage", "agentMessage", "UserMessage", "AgentMessage"):
+                            raise ValueError("聊天索引消息类型不合法")
+                        messages.append({"role": "user" if role_raw.lower() == "usermessage" else "assistant", "text": text})
+                if replacement is not None:
+                    messages.extend(replacement["messages"])
+                    turn = replacement["turn"]
+                    entry["coverage"] = "本机历史前缀＋当前续聊记录；旧索引落后，按当前记录替换重叠段；不含完整工具输出"
+                entry["saved_turn_status"] = dict(turn) if turn else {}
+                entry["runtime"] = "未核验即时状态；保存轮次：" + (turn["status"] if turn else "未知")
+                add_dialogue(entry, messages)
+                entries[identity] = entry
+            except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, OverflowError) as error:
+                errors.append(f"Codex 线程读取失败：{identity}：{safe_text(error)}")
+    except (OSError, sqlite3.Error, ValueError, OverflowError) as error:
         errors.append(f"Codex 读取失败：{error}")
     finally:
         if state:
@@ -189,7 +199,8 @@ def collect(home=None, allowed_ids=None):
             for record in json_lines(path):
                 if record.get("isSidechain"):
                     continue
-                entry["cwd"] = record.get("cwd", entry["cwd"])
+                if isinstance(record.get("cwd"), str):
+                    entry["cwd"] = record["cwd"]
                 if record.get("type") in ("ai-title", "custom-title") and not identity.startswith("codex:"):
                     entry["title"] = record.get("customTitle") or record.get("aiTitle") or entry.get("title")
                 if record.get("type") not in ("user", "assistant") or not isinstance(record.get("message"), dict):

@@ -49,28 +49,31 @@ def read_activity(source_ids, home=None, gateway_snapshot=None):
             state = read_database(home / ".codex/state_5.sqlite")
             history = read_database(home / ".codex/thread_history_1.sqlite")
             for identity in identities:
-                row = state.execute("SELECT updated_at,rollout_path FROM threads WHERE id=?", (identity,)).fetchone()
-                turn = history.execute("SELECT status, started_at, completed_at FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 1", (identity,)).fetchone()
-                basis = "Codex 本机保存轮次；不是进程心跳。进行中记录超过2分钟无更新则待确认；本轮结束不等于任务结项。"
-                unreadable = False
                 try:
-                    replacement = replacement_segment(row["rollout_path"], identity, turn) if row else None
-                    if replacement is not None:
-                        turn = replacement["turn"]
-                        basis = "Codex 当前续聊记录（旧索引落后）；不是进程心跳。本轮结束不等于任务结项。"
-                except (OSError, ValueError, TypeError) as error:
-                    turn = None
-                    unreadable = True
-                    basis = "当前聊天记录读取失败，不能沿用旧轮次状态。"
-                    errors.append("Codex 当前状态读取失败：" + safe_text(error))
-                updated = datetime.fromtimestamp(row[0], TIMEZONE).isoformat() if row else None
-                status = status_record(turn["status"] if turn else None, updated, basis)
-                if unreadable:
-                    status["label"] = "记录不可读，状态待核验"
-                status["started_at"] = event_time(turn["started_at"]) if turn else None
-                status["completed_at"] = event_time(turn["completed_at"]) if turn and turn["status"] in ("completed", "failed", "interrupted") else None
-                statuses["codex:" + identity] = status
-        except (OSError, sqlite3.Error, ValueError) as error:
+                    row = state.execute("SELECT updated_at,rollout_path FROM threads WHERE id=?", (identity,)).fetchone()
+                    turn = history.execute("SELECT status, started_at, completed_at FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal DESC LIMIT 1", (identity,)).fetchone()
+                    basis = "Codex 本机保存轮次；不是进程心跳。进行中记录超过2分钟无更新则待确认；本轮结束不等于任务结项。"
+                    unreadable = False
+                    try:
+                        replacement = replacement_segment(row["rollout_path"], identity, turn) if row else None
+                        if replacement is not None:
+                            turn = replacement["turn"]
+                            basis = "Codex 当前续聊记录（旧索引落后）；不是进程心跳。本轮结束不等于任务结项。"
+                    except (OSError, ValueError, TypeError) as error:
+                        turn = None
+                        unreadable = True
+                        basis = "当前聊天记录读取失败，不能沿用旧轮次状态。"
+                        errors.append("Codex 当前状态读取失败：" + safe_text(error))
+                    updated = datetime.fromtimestamp(row[0], TIMEZONE).isoformat() if row and isinstance(row[0], (int, float)) and not isinstance(row[0], bool) else None
+                    status = status_record(turn["status"] if turn else None, updated, basis)
+                    if unreadable:
+                        status["label"] = "记录不可读，状态待核验"
+                    status["started_at"] = event_time(turn["started_at"]) if turn else None
+                    status["completed_at"] = event_time(turn["completed_at"]) if turn and turn["status"] in ("completed", "failed", "interrupted") else None
+                    statuses["codex:" + identity] = status
+                except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError) as error:
+                    errors.append(f"Codex 线程状态读取失败：codex:{identity}：{safe_text(error)}")
+        except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError) as error:
             errors.append("Codex 状态读取失败：" + safe_text(error))
         finally:
             if state is not None:
@@ -79,7 +82,7 @@ def read_activity(source_ids, home=None, gateway_snapshot=None):
                 history.close()
     for path in (home / ".claude/sessions").glob("*.json"):
         try:
-            record = json.loads(path.read_text())
+            record = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(record, dict) or not isinstance(record.get("sessionId"), str):
                 continue
             updated = datetime.fromtimestamp(timestamp(record.get("updatedAt")), TIMEZONE).isoformat()

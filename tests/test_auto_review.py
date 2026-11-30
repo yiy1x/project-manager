@@ -153,6 +153,34 @@ class CompletionReaderTests(unittest.TestCase):
         self.assertTrue(actual["completed_prefix"]["completed"])
         self.assertEqual(actual["completed_prefix"]["turn_key"], "turn-one")
 
+    def test_cross_rollout_completed_index_does_not_seek_old_offset_in_new_file(self):
+        rollout_two = self.home / "rollout-two.jsonl"
+        records_two = [
+            {"type": "session_meta", "ordinal": 10, "timestamp": "2026-11-13T11:00:00+08:00", "payload": {"id": "tracked", "timestamp": "2026-11-13T11:00:00+08:00"}},
+            self.event(11, "task_started", turn_id="turn-two", started_at=1794539460),
+            self.message(12, "UserMessage", "新文件的进行中提问"),
+        ]
+        rollout_two.write_text("\n".join(json.dumps(record) for record in records_two) + "\n", encoding="utf-8")
+        with sqlite3.connect(self.home / ".codex/state_5.sqlite") as connection:
+            connection.execute("UPDATE threads SET rollout_path=? WHERE id='tracked'", (str(rollout_two),))
+        with sqlite3.connect(self.home / ".codex/thread_history_1.sqlite") as connection:
+            connection.execute("UPDATE thread_turns SET rollout_byte_offset=999999 WHERE turn_id='turn-one'")
+            connection.execute("INSERT INTO thread_turns VALUES ('tracked','turn-two',11,0,'inProgress',1794539460,NULL)")
+            connection.execute("INSERT INTO thread_items VALUES ('tracked','turn-one','item-2','userMessage',2,1794535800000,?)", (json.dumps({"id": None, "content": [{"type": "Text", "text": "旧文件提问"}]}),))
+        source = read_source("codex:tracked", self.home)
+        self.assertFalse(source["completed"])
+        self.assertEqual(source["turn_key"], "turn-two")
+        self.assertEqual([message["message_id"] for message in source["messages"]], ["item-2", "message-12"])
+
+    def test_empty_timestamp_in_rollout_does_not_crash_read_source(self):
+        self.records[2]["timestamp"] = ""
+        self.records[3]["timestamp"] = "not-a-date"
+        self.write()
+        source = read_source("codex:tracked", self.home)
+        self.assertTrue(source["completed"])
+        self.assertEqual(source["messages"][0]["occurred_at"], "")
+        self.assertEqual(source["messages"][1]["occurred_at"], "")
+
 
 class ExecutionQueueTests(unittest.TestCase):
     def setUp(self):
@@ -405,6 +433,50 @@ class ExecutionQueueTests(unittest.TestCase):
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM review_results").fetchone()[0], 0)
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM review_events").fetchone()[0], 0)
             self.assertEqual(connection.execute("SELECT fingerprint FROM baselines WHERE id='codex:tracked'").fetchone()[0], self.initial_fingerprint)
+        self.assertEqual(self.jobs()[0]["status"], "superseded")
+        self.assertIsNone(self.jobs()[0]["error"])
+
+    def test_scan_skips_claude_sources_without_error_and_marks_paused_in_review_state(self):
+        claude_task = {**self.task, "id": "claude-only", "name": "Claude任务", "source_ids": ["claude:one"]}
+        self.write("analysis.json", {"tasks": [self.task, claude_task]})
+        self.write("tracking.json", {"mode": "allowlist", "source_ids": ["codex:tracked", "claude:one"]})
+        self.service.scan()
+        self.assertEqual(self.service.error, "")
+        self.assertEqual([call.args[0] for call in self.reader.call_args_list], ["codex:tracked"])
+        with self.service.connect() as connection:
+            state = auto_review.review_state(connection, {**claude_task, "queue": "跟进中", "needs_review": True}, [], True)
+            self.assertEqual(state["state"], "paused")
+
+    def test_completed_job_requeues_when_turn_key_reused_with_new_fingerprint(self):
+        self.source["turn_key"] = ""
+        self.service.scan()
+        self.due()
+        self.assertTrue(self.service.process_one())
+        self.assertEqual([job["status"] for job in self.jobs()], ["completed"])
+        self.source["messages"].extend([self.message(5, "user", "同空key新轮"), self.message(6, "assistant", "新轮完成")])
+        self.source["fingerprint"] = fingerprint(self.source["messages"])
+        self.result["events"][0]["evidence_ids"] = ["message-5"]
+        self.service.scan()
+        self.assertEqual([job["status"] for job in self.jobs()], ["completed", "queued"])
+        self.due()
+        self.assertTrue(self.service.process_one())
+        self.assertEqual([job["status"] for job in self.jobs()], ["completed", "completed"])
+        self.assertEqual(self.runner.call_count, 2)
+        with self.service.connect() as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM review_events").fetchone()[0], 2)
+
+    def test_pausing_task_while_runner_fails_marks_job_superseded_without_error(self):
+        def fail_after_pause(packet, options):
+            with self.service.connect() as connection:
+                connection.execute("INSERT INTO tasks VALUES ('task','暂不跟进')")
+            raise ValueError("Codex回读失败：cancelled")
+
+        self.runner.side_effect = fail_after_pause
+        self.service.scan()
+        self.due()
+        self.service.process_one()
+        self.assertEqual(self.jobs()[0]["status"], "superseded")
+        self.assertIsNone(self.jobs()[0]["error"])
 
     def test_result_timeline_cursor_and_job_roll_back_together(self):
         self.service.scan()
@@ -515,6 +587,11 @@ class RunnerSafetyTests(unittest.TestCase):
         stdout = json.dumps({"type": "item.completed", "item": {"type": "mcp_tool_call"}})
         with self.assertRaisesRegex(ValueError, "未授权的工具"):
             self.run_fake_cli(stdout=stdout)
+
+    def test_runner_ignores_non_object_or_null_item_stdout_events(self):
+        stdout = "\n".join(["123", "null", json.dumps({"type": "thread.started", "item": None})])
+        result, _, _ = self.run_fake_cli(stdout=stdout)
+        self.assertEqual(result["events"][0]["evidence_ids"], ["actual-message-uuid"])
 
     def test_cancel_tolerates_process_exit_race(self):
         runner = auto_review.CodexRunner(Path("/tmp"))

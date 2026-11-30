@@ -58,7 +58,7 @@ def save_manual(connection, body, task_id):
 
 def load_history(root, connection):
     path = root / "timeline.json"
-    curated = json.loads(path.read_text())["events"] if path.exists() else []
+    curated = json.loads(path.read_text(encoding="utf-8"))["events"] if path.exists() else []
     events = [{**event, "origin": "review"} for event in curated]
     events.extend(json.loads(row[0]) for row in connection.execute("SELECT payload FROM review_events"))
     events.extend(json.loads(row[0]) for row in connection.execute("SELECT payload FROM milestones"))
