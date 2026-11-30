@@ -1,5 +1,7 @@
 import json
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -57,6 +59,40 @@ class CurrentRolloutTests(unittest.TestCase):
         self.assertFalse(activity["errors"])
         self.assertEqual(activity["statuses"]["codex:industry"]["label"], "本轮已结束")
 
+    def test_imported_claude_archive_cannot_overwrite_new_codex_continuation(self):
+        expected = collect(home=self.home, allowed_ids={"codex:industry"})["entries"][0]
+        archive = self.home / ".claude/projects/imported/synthetic.jsonl"
+        archive.parent.mkdir(parents=True)
+        archive.write_text(json.dumps({"type": "assistant", "timestamp": "2025-01-01T00:00:00Z", "message": {"content": "旧的Claude导入原文"}}))
+        (self.home / ".codex/external_agent_session_imports.json").write_text(json.dumps({"records": [{"source_path": str(archive), "imported_thread_id": "industry"}]}))
+        actual = collect(home=self.home, allowed_ids={"codex:industry"})["entries"][0]
+        self.assertEqual(actual["fingerprint"], expected["fingerprint"])
+        self.assertEqual(actual["message_count"], expected["message_count"])
+        self.assertEqual(actual["latest_response"], "新报告已交付")
+        self.assertEqual(actual["updated"], expected["updated"])
+        self.assertEqual(actual["original_path"], str(archive.resolve()))
+        self.assertEqual(actual["aliases"], ["claude:synthetic"])
+
+    def test_same_file_completion_and_new_turn_override_lagging_index(self):
+        with sqlite3.connect(self.home / ".codex/thread_history_1.sqlite") as connection:
+            connection.execute("UPDATE thread_turns SET started_at=1794454842,status='inProgress',completed_at=NULL")
+        finished = read_activity({"codex:industry"}, self.home, self.gateway)
+        self.assertEqual(finished["statuses"]["codex:industry"]["raw"], "completed")
+        self.records.extend([self.event("task_started", turn_id="later", started_at=1794457000), self.message("user", "同文件的新轮", 580)])
+        self.write()
+        with sqlite3.connect(self.home / ".codex/thread_history_1.sqlite") as connection:
+            connection.execute("UPDATE thread_turns SET status='completed',completed_at=1794456752")
+        entry = collect(home=self.home, allowed_ids={"codex:industry"})["entries"][0]
+        self.assertEqual(entry["saved_turn_status"]["status"], "inProgress")
+        self.assertEqual(entry["latest_request"], "同文件的新轮")
+
+    def test_null_event_payload_is_marked_unreadable_not_a_completed_turn(self):
+        self.records.append({"type": "event_msg", "payload": None})
+        self.write()
+        activity = read_activity({"codex:industry"}, self.home, self.gateway)
+        self.assertEqual(activity["statuses"]["codex:industry"]["kind"], "unknown")
+        self.assertTrue(activity["errors"])
+
     def test_compaction_tool_text_and_duplicate_response_are_not_dialogue(self):
         self.records.extend([
             {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": "private-compaction"}},
@@ -94,13 +130,48 @@ class CurrentRolloutTests(unittest.TestCase):
             activity = read_activity({"codex:industry"}, self.home, self.gateway)
             self.assertEqual(activity["statuses"]["codex:industry"]["kind"], "unknown")
 
-    def test_missing_file_or_caught_up_index_keeps_existing_index_path(self):
+    def test_missing_file_does_not_fall_back_to_failed_index(self):
         self.assertIsNone(replacement_segment(self.path, "industry", {"started_at": 1794454842}))
         self.path.unlink()
         snapshot = collect(home=self.home, allowed_ids={"codex:industry"})
+        self.assertTrue(snapshot["errors"])
+        self.assertTrue(snapshot["entries"][0]["source_stale"])
+        self.assertEqual(snapshot["entries"][0]["saved_turn_status"], {})
+        status = read_activity({"codex:industry"}, self.home, self.gateway)["statuses"]["codex:industry"]
+        self.assertEqual(status["kind"], "unknown")
+        self.assertIn("待核验", status["label"])
+
+    @unittest.skipUnless(shutil.which("zstd"), "compressed rollout support needs zstd")
+    def test_compressed_replacement_beats_failed_index_and_keeps_fingerprint(self):
+        expected = collect(home=self.home, allowed_ids={"codex:industry"})["entries"][0]
+        compressed = subprocess.check_output([shutil.which("zstd"), "-q", "-c"], input=self.path.read_bytes())
+        archive = self.path.with_suffix(".jsonl.zst")
+        archive.write_bytes(compressed)
+        self.path.unlink()
+        snapshot = collect(home=self.home, allowed_ids={"codex:industry"})
         self.assertFalse(snapshot["errors"])
-        self.assertEqual(snapshot["entries"][0]["latest_request"], "旧失败分支内容")
-        self.assertEqual(snapshot["entries"][0]["saved_turn_status"]["status"], "failed")
+        actual = snapshot["entries"][0]
+        self.assertEqual(actual["fingerprint"], expected["fingerprint"])
+        self.assertEqual(actual["latest_response"], "新报告已交付")
+        self.assertEqual(actual["saved_turn_status"]["status"], "completed")
+        self.assertNotIn("旧失败分支内容", json.dumps(actual, ensure_ascii=False))
+        self.assertEqual(read_activity({"codex:industry"}, self.home, self.gateway)["statuses"]["codex:industry"]["label"], "本轮已结束")
+        self.assertFalse(self.path.exists())
+        self.assertEqual(archive.read_bytes(), compressed)
+
+    @unittest.skipUnless(shutil.which("zstd"), "compressed rollout support needs zstd")
+    def test_wrong_identity_or_corrupt_archive_cannot_claim_completion(self):
+        self.records[0]["payload"]["id"] = "another-thread"
+        self.write()
+        archive = self.path.with_suffix(".jsonl.zst")
+        archive.write_bytes(subprocess.check_output([shutil.which("zstd"), "-q", "-c"], input=self.path.read_bytes()))
+        self.path.unlink()
+        for corrupt in (False, True):
+            if corrupt:
+                archive.write_bytes(b"invalid compressed content")
+            activity = read_activity({"codex:industry"}, self.home, self.gateway)
+            self.assertEqual(activity["statuses"]["codex:industry"]["kind"], "unknown")
+            self.assertTrue(activity["errors"])
 
 
 if __name__ == "__main__":

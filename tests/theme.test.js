@@ -23,3 +23,11 @@ test("绿色主题主辅文字与状态文字至少4.5:1对比度", () => {
   assert.ok(contrast(palette.surface, palette.accent) >= 4.5);
   assert.notEqual(palette.paper, "#ffffff");
 });
+
+test("窄屏也保留项目导航、任务列表和详情，不再使用点击进入式隐藏", () => {
+  assert.doesNotMatch(css, /show-detail|navigation-open/);
+  assert.doesNotMatch(css, /#(?:detail|task-list)\s*\{[^}]*display:\s*none/);
+  assert.match(css, /@media \(max-width: 1100px\)/);
+  assert.match(css, /@media \(max-width: 660px\)/);
+  assert.match(css, /\.quick-follow\s*\{[^}]*display:\s*inline-flex/);
+});

@@ -31,7 +31,10 @@ def digest(value):
 
 def settings(root):
     path = root / "analysis_settings.json"
-    options = {**DEFAULTS, **(json.loads(path.read_text()) if path.exists() else {})}
+    configured = json.loads(path.read_text()) if path.exists() else {}
+    if not isinstance(configured, dict):
+        raise ValueError("自动分析配置必须是JSON对象")
+    options = {**DEFAULTS, **configured}
     if type(options["enabled"]) is not bool:
         raise ValueError("自动分析开关不合法")
     for key in DEFAULTS.keys() - {"enabled"}:
@@ -247,7 +250,7 @@ class ReviewService:
         return cursor
 
     def notify(self):
-        self.feed.publish(self.feed.current())
+        self.feed.notify()
         self.wake.set()
 
     def scan(self):
@@ -286,7 +289,7 @@ class ReviewService:
                         identity_key = digest([task["id"], identity, source["turn_key"]])
                         connection.execute("UPDATE review_jobs SET status='superseded' WHERE task_id=? AND source_id=? AND status IN ('queued','retry','failed') AND id<>?", (task["id"], identity, identity_key))
                         existing = connection.execute("SELECT status,payload FROM review_jobs WHERE id=?", (identity_key,)).fetchone()
-                        if existing and existing["status"] in ("queued", "retry", "superseded") and json.loads(existing["payload"])["fingerprint"] != payload["fingerprint"]:
+                        if existing and (existing["status"] == "superseded" or existing["status"] in ("queued", "retry", "failed") and any(json.loads(existing["payload"]).get(key) != payload[key] for key in ("fingerprint", "manual_fingerprint"))):
                             connection.execute("UPDATE review_jobs SET status='queued',attempts=0,error=NULL,available_at=?,payload=? WHERE id=?", (time.time() + options["settle_seconds"], json.dumps(payload, ensure_ascii=False), identity_key))
                         elif not existing:
                             connection.execute("INSERT INTO review_jobs(id,task_id,source_id,turn_key,status,available_at,created_at,payload) VALUES (?,?,?,?,'queued',?,?,?)", (identity_key, task["id"], identity, source["turn_key"], time.time() + options["settle_seconds"], now(), json.dumps(payload, ensure_ascii=False)))
@@ -308,8 +311,10 @@ class ReviewService:
             if not job:
                 return False
             job = dict(job)
-            tasks, _ = self.tasks(connection)
-            if not any(task["id"] == job["task_id"] for task in tasks):
+            tasks, allowed = self.tasks(connection)
+            task = next((task for task in tasks if task["id"] == job["task_id"]), None)
+            payload = json.loads(job["payload"])
+            if not task or job["source_id"] not in allowed or job["source_id"] not in task["source_ids"] or digest(task) != payload["manual_fingerprint"]:
                 connection.execute("UPDATE review_jobs SET status='superseded' WHERE id=?", (job["id"],))
                 connection.execute("UPDATE review_meta SET value=value+1 WHERE id='revision'")
                 self.notify()
@@ -331,6 +336,14 @@ class ReviewService:
                 raise ValueError("轮次记录尚未稳定，稍后重试")
             supplied = {message["id"] for message in payload["packet"]["increment"]}
             packet = {**payload["packet"], **({"validation_feedback": job["error"]} if job.get("error") else {})}
+            with self.lock, self.connect() as connection:
+                tasks, allowed = self.tasks(connection)
+                task = next((task for task in tasks if task["id"] == job["task_id"]), None)
+                if not settings(self.root)["enabled"] or not task or job["source_id"] not in allowed or job["source_id"] not in task["source_ids"] or digest(task) != payload["manual_fingerprint"]:
+                    connection.execute("UPDATE review_jobs SET status='superseded' WHERE id=?", (job["id"],))
+                    connection.execute("UPDATE review_meta SET value=value+1 WHERE id='revision'")
+                    self.notify()
+                    return True
             result = validate_result(self.runner(packet, options), [message for message in payload["messages"] if message["message_id"] in supplied])
             self.apply(job, payload, result)
         except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:

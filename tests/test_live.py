@@ -126,6 +126,33 @@ class RouteFeedTests(unittest.TestCase):
         self.assertFalse(result["connected"])
         self.assertEqual(result["routes"], [])
 
+    def test_local_notification_never_renews_upstream_age(self):
+        feed = RouteFeed()
+        channel = queue.Queue(maxsize=4)
+        feed.subscribers.add(channel)
+        with patch("live.time.monotonic", return_value=100):
+            feed.publish(delta([route()]))
+        with patch("live.time.monotonic", return_value=139):
+            feed.notify()
+            self.assertTrue(feed.current()["connected"])
+        with patch("live.time.monotonic", return_value=141):
+            feed.notify()
+            self.assertFalse(feed.current()["connected"])
+        self.assertEqual(feed.received_at, 100)
+        self.assertTrue(channel.get_nowait()["connected"])
+        self.assertTrue(channel.get_nowait()["connected"])
+        self.assertFalse(channel.get_nowait()["connected"])
+
+    def test_old_caller_snapshot_cannot_overwrite_new_upstream_in_local_notify(self):
+        feed = RouteFeed()
+        feed.publish(delta([route()]))
+        older = feed.current()
+        feed.publish(delta([route(done=True)], seq=2))
+        feed.notify()
+        self.assertEqual(feed.current()["seq"], 2)
+        self.assertTrue(feed.current()["routes"][0]["done"])
+        self.assertFalse(older["routes"][0]["done"])
+
     def test_reader_failure_drops_routes_without_busy_retrying(self):
         called = threading.Event()
 

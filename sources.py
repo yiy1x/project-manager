@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from codex_records import replacement_segment
+from rollout_io import message_text
 from configuration import source_home
 
 TIMEZONE = ZoneInfo("Asia/Shanghai")
@@ -20,14 +21,31 @@ def now():
 def safe_text(value):
     value = str(value or "")
     value = re.sub(r"\b(?:sk-|sk_)[A-Za-z0-9_-]{16,}", "[已隐藏密钥]", value)
-    value = re.sub(r"(?i)((?:api[_ -]?key|authorization|auth[_ -]?token|appid|password)\s*[\"']?\s*[:=]\s*)([^\s,;}]+)", r"\1[已隐藏凭据]", value)
+    value = re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})", "[已隐藏密钥]", value)
+    pattern = r'''(?i)((?:api[_ -]?key|authorization|auth[_ -]?token|appid|password)\s*["']?\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*'|(?:Bearer|Basic|Token)\s+[^\s,;}\]"']+|[^\s,;}\]"']+)'''
+    def redact(match):
+        secret = match[2]
+        quote = secret[0] if secret[0] in ("'", '"') else ""
+        return match[1] + quote + "[已隐藏凭据]" + quote
+    value = re.sub(pattern, redact, value)
     return value
 
 
 def text_of(content):
     if isinstance(content, str):
         return content
-    return "\n".join(part.get("text", "") for part in content or [] if isinstance(part, dict) and part.get("type", "text") in ("text", "input_text", "output_text"))
+    if content is None:
+        return ""
+    if not isinstance(content, list):
+        raise ValueError("聊天正文必须是文字或内容列表")
+    texts = []
+    for part in content:
+        if isinstance(part, dict) and str(part.get("type", "text")).lower() in ("text", "input_text", "output_text"):
+            text = part.get("text", "")
+            if not isinstance(text, str):
+                raise ValueError("聊天文字字段格式不合法")
+            texts.append(text)
+    return "\n".join(texts)
 
 
 def json_lines(path):
@@ -35,7 +53,9 @@ def json_lines(path):
     with opener(path, "rt", encoding="utf-8") as stream:
         for line in stream:
             try:
-                yield json.loads(line)
+                record = json.loads(line)
+                if isinstance(record, dict):
+                    yield record
             except json.JSONDecodeError:
                 continue
 
@@ -56,12 +76,12 @@ def add_dialogue(entry, messages):
     user = [message for message in direct if message["role"] == "user"]
     assistant = [message for message in direct if message["role"] == "assistant"]
     entry["message_count"] = len(messages)
-    entry["latest_request"] = safe_text(user[-1]["text"][:1600]) if user else ""
-    entry["latest_response"] = safe_text(assistant[-1]["text"][:2200]) if assistant else ""
-    entry["recent_requests"] = [safe_text(message["text"][:260]) for message in user[-6:]]
+    entry["latest_request"] = safe_text(user[-1]["text"])[:1600] if user else ""
+    entry["latest_response"] = safe_text(assistant[-1]["text"])[:2200] if assistant else ""
+    entry["recent_requests"] = [safe_text(message["text"])[:260] for message in user[-6:]]
     entry["fingerprint"] = hashlib.sha256(json.dumps(messages, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     if not entry.get("title"):
-        entry["title"] = safe_text(user[0]["text"].splitlines()[0][:90]) if user else "无正文会话"
+        entry["title"] = safe_text(user[0]["text"]).splitlines()[0][:90] if user else "无正文会话"
 
 
 def collect(home=None, allowed_ids=None):
@@ -79,6 +99,9 @@ def collect(home=None, allowed_ids=None):
         except (OSError, EOFError) as error:
             errors.append(f"路由记录读取失败：{path.name}：{error}")
     for route in routes:
+        if not isinstance(route.get("agent", "unknown"), str) or route.get("session") is not None and not isinstance(route.get("session"), str):
+            errors.append("路由记录中的来源或会话ID格式不合法")
+            continue
         identity = (route.get("agent", "unknown"), route.get("session"))
         route_groups.setdefault(identity, []).append(route)
     statistics["route_requests"] = len(routes)
@@ -109,8 +132,8 @@ def collect(home=None, allowed_ids=None):
         statistics["codex_threads"] = len(rows)
         for row in rows:
             identity = "codex:" + row["id"]
-            internal = '"subagent"' in row["source"] or row["source"] == "guardian"
-            entry = {"id": identity, "native_id": row["id"], "source": "Codex", "title": row["name"] or row["title"], "cwd": row["cwd"], "category": "系统/子代理" if internal else "聊天", "updated": datetime.fromtimestamp(row["updated_at"], TIMEZONE).isoformat(), "archived": bool(row["archived"]), "path": row["rollout_path"], "link": f"codex://threads/{row['id']}", "route_evidence": "索引声明 catboss；历史调用未全部留存", "aliases": [], "coverage": "本机保存的用户与助手文字；不含完整工具输出"}
+            internal = '"subagent"' in (row["source"] or "") or row["source"] == "guardian"
+            entry = {"id": identity, "native_id": row["id"], "source": "Codex", "title": safe_text(row["name"] or row["title"]), "cwd": row["cwd"], "category": "系统/子代理" if internal else "聊天", "updated": datetime.fromtimestamp(row["updated_at"], TIMEZONE).isoformat(), "archived": bool(row["archived"]), "path": row["rollout_path"], "link": f"codex://threads/{row['id']}", "route_evidence": "索引声明 catboss；历史调用未全部留存", "aliases": [], "coverage": "本机保存的用户与助手文字；不含完整工具输出"}
             if row["id"] in imported_reverse:
                 entry["aliases"] = ["claude:" + imported_reverse[row["id"]]]
                 entry["route_evidence"] = "Claude 历史导入副本，不能据此证明原调用走猫老大"
@@ -129,7 +152,9 @@ def collect(home=None, allowed_ids=None):
                     if replacement is not None and message_row["rollout_ordinal"] >= replacement["boundary"]:
                         continue
                     message = json.loads(message_row["item_json"])
-                    text = message.get("text") or text_of(message.get("content"))
+                    if not isinstance(message, dict):
+                        raise ValueError("聊天索引消息格式不合法")
+                    text = message_text(message)
                     if text.startswith("[external_agent_tool_") or text == "<EXTERNAL SESSION IMPORTED>":
                         continue
                     messages.append({"role": "user" if message["type"] == "userMessage" else "assistant", "text": text})
@@ -155,14 +180,19 @@ def collect(home=None, allowed_ids=None):
     statistics["import_duplicates"] = len(imported)
     for path in claude_paths:
         identity = "codex:" + imported[path.stem] if path.stem in imported else "claude:" + path.stem
+        if identity.startswith("codex:") and identity in entries:
+            entries[identity]["original_path"] = str(path)
+            continue
         messages = []
         entry = entries.get(identity, {"id": identity, "native_id": path.stem, "source": "Claude Code", "category": "聊天", "title": None, "cwd": "", "aliases": [], "route_evidence": "历史关联记录，路由未证实", "coverage": "本机保存的用户与助手文字；不含完整工具输出"})
         try:
             for record in json_lines(path):
+                if record.get("isSidechain"):
+                    continue
                 entry["cwd"] = record.get("cwd", entry["cwd"])
                 if record.get("type") in ("ai-title", "custom-title") and not identity.startswith("codex:"):
                     entry["title"] = record.get("customTitle") or record.get("aiTitle") or entry.get("title")
-                if record.get("type") not in ("user", "assistant"):
+                if record.get("type") not in ("user", "assistant") or not isinstance(record.get("message"), dict):
                     continue
                 text = text_of(record.get("message", {}).get("content"))
                 if text.strip():
@@ -173,10 +203,11 @@ def collect(home=None, allowed_ids=None):
                 entry["path"] = str(path)
                 entry["runtime"] = "仅有保存记录，不代表进程正在运行"
             add_dialogue(entry, messages)
+            entry["title"] = safe_text(entry["title"])
             if not messages:
                 entry["category"] = "仅标题"
             entries[identity] = entry
-        except OSError as error:
+        except (OSError, ValueError, TypeError) as error:
             errors.append(f"Claude 读取失败：{path.stem}：{error}")
     gateway_paths = list((home / ".config/catboss/gateway-conversations").glob("*/*/turns.jsonl"))
     if allowed_ids is not None:
@@ -196,8 +227,15 @@ def collect(home=None, allowed_ids=None):
                 messages = []
                 seen = set()
                 for turn in turns:
-                    for message in turn.get("input", []) + turn.get("output", []):
+                    incoming, outgoing = turn.get("input", []), turn.get("output", [])
+                    if not isinstance(incoming, list) or not isinstance(outgoing, list):
+                        raise ValueError("网关输入输出必须是列表")
+                    for message in incoming + outgoing:
+                        if not isinstance(message, dict):
+                            continue
                         text = message.get("text", "")
+                        if not isinstance(text, str) or message.get("role") not in ("user", "assistant"):
+                            continue
                         key = (message.get("role"), text)
                         if message.get("kind") != "text" or message.get("role") not in ("user", "assistant") or key in seen:
                             continue
@@ -206,7 +244,7 @@ def collect(home=None, allowed_ids=None):
                 add_dialogue(entry, messages)
                 entries[identity] = entry
             entries[identity]["gateway"] = {"records": len(turns), "last": last.get("time"), "status": last.get("status"), "cut": any(turn.get("cut") for turn in turns)}
-        except OSError as error:
+        except (OSError, ValueError, TypeError) as error:
             errors.append(f"网关读取失败：{path.parent.name}：{error}")
     for (agent, session), group in route_groups.items():
         identity = f"{agent}:{session}" if session else f"route:{agent}"

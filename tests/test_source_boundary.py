@@ -10,7 +10,7 @@ from check_source_tree import inspect_index, path_error
 
 class SourceBoundaryTests(unittest.TestCase):
     def test_private_paths_are_rejected_at_any_depth(self):
-        for name in ("data/user.json", "nested/demo-data/user.json", "review-runs/result.json", ".local-private/file", "analysis.json", "nested/timeline.json", "auth.json", ".env", ".env.local", "archive.sqlite3-wal", "database.db", "chat.jsonl", "trace.log", "private.key", "source.zip", "盘点报告.md"):
+        for name in ("data/user.json", "nested/demo-data/user.json", "review-runs/result.json", ".local-private/file", "analysis.json", "nested/timeline.json", "auth.json", ".env", ".env.local", "archive.sqlite3-wal", "database.db", "chat.jsonl", "chat.jsonl.zst", "trace.log", "private.key", "source.zip", "盘点报告.md"):
             with self.subTest(name=name):
                 self.assertIsNotNone(path_error(name))
 

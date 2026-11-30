@@ -92,6 +92,14 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(self.request("/api/queue", {"task_id": "pet", "queue": "已完成"}, headers=headers)[0], 403)
         self.assertEqual(self.task()["queue"], "跟进中")
 
+    def test_first_state_does_not_skip_scan_when_monotonic_clock_is_small(self):
+        with app.database() as connection:
+            connection.execute("DELETE FROM snapshot")
+        with patch("app.time.monotonic", return_value=5):
+            app.initialize()
+            data = self.data()
+        self.assertEqual(len(data["tasks"]), 3)
+
     def test_completion_refresh_restart_restore_and_pause(self):
         self.post("/api/notes", {"task_id": "pet", "text": "保留提醒"})
         self.post("/api/queue", {"task_id": "pet", "queue": "已完成"})
@@ -236,6 +244,24 @@ class ManagerTests(unittest.TestCase):
         self.post("/api/refresh", {})
         self.assertNotIn("source_stale", self.task()["sources"][0])
         self.assertEqual(self.task()["queue"], "已完成")
+
+    def test_unreadable_rollout_keeps_cached_dialogue_but_not_current_failure_status(self):
+        self.snapshot["entries"][1].update(latest_response="此前已核验的结果", saved_turn_status={"status": "completed"})
+        self.post("/api/refresh", {})
+        self.snapshot["entries"][1].update(latest_response="落后索引的截断片段", fingerprint="incomplete", source_stale=True, saved_turn_status={})
+        self.post("/api/refresh", {})
+        entry = self.task()["sources"][0]
+        self.assertTrue(entry["source_stale"])
+        self.assertEqual(entry["latest_response"], "此前已核验的结果")
+        self.assertEqual(entry["fingerprint"], "original")
+        self.assertEqual(entry["saved_turn_status"], {})
+        self.assertEqual(self.task()["queue"], "跟进中")
+        self.snapshot["entries"][1].pop("source_stale")
+        self.snapshot["entries"][1].update(latest_response="归档恢复后的结果", saved_turn_status={"status": "completed"})
+        self.post("/api/refresh", {})
+        self.assertNotIn("source_stale", self.task()["sources"][0])
+        self.assertEqual(self.task()["sources"][0]["latest_response"], "归档恢复后的结果")
+        self.assertEqual(self.task()["queue"], "跟进中")
 
     def test_database_context_closes_and_rolls_back(self):
         with app.database() as connection:
@@ -425,6 +451,39 @@ class SourceTests(unittest.TestCase):
 
     def test_credential_masking(self):
         self.assertNotIn("sk-secret", sources.safe_text("sk-secret123456789012345678901234567890"))
+
+    def test_credentials_with_schemes_and_quoted_spaces_are_fully_masked(self):
+        secret = "synthetic-credential-value"
+        for sample in (f"Authorization: Bearer {secret}", f"authorization: Basic {secret}", f"--header 'Authorization: Bearer {secret}'", json.dumps({"Authorization": "Bearer " + secret}), f"password='synthetic pass phrase'", f'api_key="{secret}"'):
+            masked = sources.safe_text(sample)
+            self.assertNotIn(secret, masked)
+            self.assertNotIn("synthetic pass phrase", masked)
+            self.assertIn("已隐藏", masked)
+        result = sources.safe_text(json.dumps({"authorization": "Bearer " + secret, "other": "retained"}))
+        self.assertEqual(json.loads(result)["other"], "retained")
+
+    def test_credential_redaction_precedes_title_and_preview_truncation(self):
+        token = "sk-" + "a" * 32
+        for length in (90, 260, 1600, 2200):
+            entry = {}
+            text = "x" * (length - 8) + " " + token
+            sources.add_dialogue(entry, [{"role": "user", "text": text}, {"role": "assistant", "text": text}])
+            self.assertNotIn("sk-", json.dumps(entry))
+
+    def test_invalid_log_objects_and_sidechain_do_not_pollute_claude_collection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            route = home / ".config/catboss/routing/test.jsonl"
+            route.parent.mkdir(parents=True)
+            route.write_text('null\n[]\n{"agent":"claude","session":{},"time":"2026-01-01"}\n')
+            session = home / ".claude/projects/example/synthetic.jsonl"
+            session.parent.mkdir(parents=True)
+            session.write_text('\n'.join(json.dumps(record) for record in [None, [], {"type": "user", "message": None}, {"type": "user", "isSidechain": True, "message": {"content": "excluded-sidechain"}}, {"type": "user", "message": {"content": "visible request"}}, {"type": "assistant", "message": {"content": "visible answer"}}]))
+            snapshot = sources.collect(home=home)
+            entry = next(item for item in snapshot["entries"] if item["id"] == "claude:synthetic")
+            self.assertEqual(entry["message_count"], 2)
+            self.assertEqual(entry["latest_response"], "visible answer")
+            self.assertNotIn("excluded-sidechain", json.dumps(snapshot))
 
 
 if __name__ == "__main__":

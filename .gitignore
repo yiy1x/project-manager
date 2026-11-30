@@ -5,6 +5,7 @@ backups/
 auth.json
 credentials.json
 *.jsonl
+*.zst
 *.pem
 *.key
 *.p12

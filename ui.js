@@ -21,10 +21,19 @@ let requestVersion = 0;
 let readController = null;
 let noticeTimer = null;
 let restoredTask = null;
+let expandedView = true;
+const displayPreference = "manager-display-mode-v2";
+try { expandedView = window.localStorage?.getItem(displayPreference) !== "compact"; } catch (error) {}
 const drafts = new Map();
 const timelineDrafts = new Map();
 const timelineFilters = new Map();
 const detailExpansion = new Map();
+const catalogExpansion = new Map();
+const auxiliaryExpansion = new Map();
+const expandedDetails = new Map();
+const expandedCatalog = new Map();
+const expandedAuxiliary = new Map();
+const auxiliaryPanels = ["connection-details", "sort-details", "system-details"];
 const byId = identity => document.getElementById(identity);
 const element = (tag, text, className) => {
   const node = document.createElement(tag);
@@ -33,6 +42,59 @@ const element = (tag, text, className) => {
   return node;
 };
 const dateText = value => value ? new Date(value).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "未知";
+function disclosure(key, label, className = "", initiallyOpen = false) {
+  const node = element("details", undefined, className);
+  node.dataset.key = key;
+  node.dataset.defaultOpen = initiallyOpen ? "true" : "false";
+  node.append(element("summary", label));
+  return node;
+}
+function rememberDetails() {
+  const preferences = expandedView ? expandedDetails : detailExpansion;
+  for (const node of byId("detail").querySelectorAll("details")) preferences.set(node.dataset.key, node.open);
+}
+function applyDetailExpansion() {
+  const preferences = expandedView ? expandedDetails : detailExpansion;
+  for (const node of byId("detail").querySelectorAll("details")) {
+    node.open = Boolean(preferences.get(node.dataset.key) ?? (expandedView || node.dataset.defaultOpen === "true"));
+    node.ontoggle = () => { if (node.isConnected !== false) preferences.set(node.dataset.key, node.open); };
+  }
+}
+function rememberCatalog() {
+  const preferences = expandedView ? expandedCatalog : catalogExpansion;
+  for (const node of byId("claude-results").querySelectorAll("details")) preferences.set(node.dataset.key, node.open);
+}
+function applyCatalogExpansion() {
+  const preferences = expandedView ? expandedCatalog : catalogExpansion;
+  for (const node of byId("claude-results").querySelectorAll("details")) {
+    node.open = preferences.get(node.dataset.key) ?? expandedView;
+    node.ontoggle = () => { if (node.isConnected !== false) preferences.set(node.dataset.key, node.open); };
+  }
+}
+function applyAuxiliaryExpansion() {
+  const preferences = expandedView ? expandedAuxiliary : auxiliaryExpansion;
+  for (const identity of auxiliaryPanels) {
+    const node = byId(identity);
+    node.open = preferences.get(identity) ?? expandedView;
+    node.ontoggle = () => preferences.set(identity, node.open);
+  }
+  if (data?.auto_review?.error || data?.errors?.length) byId("system-details").open = true;
+}
+function importantPoints(points) {
+  return points.some(point => /授权|隐私|阻塞|风险|安全|待决定|待定|许可/.test(point.label) || /授权|外发|凭据|禁止/.test(point.text));
+}
+function taskLabel(task) {
+  return task.name.length > 12 && data.tasks.filter(other => other.project === task.project).length === 1 ? task.project : task.name;
+}
+function updateLayout() {
+  document.body.classList.toggle("expanded-view", expandedView);
+  byId("display-mode").textContent = expandedView ? "精简显示" : "全部展开";
+  byId("display-mode").setAttribute("aria-pressed", String(expandedView));
+}
+function showTask(identity) {
+  selected = identity;
+  render();
+}
 const navigationKey = () => JSON.stringify([project, queue, selected, inventoryVisible, catalogVisible, byId("search").value]);
 function revealRestoredTask() {
   if (!restoredTask) return;
@@ -52,6 +114,17 @@ function notify(message) {
   byId("notice").hidden = false;
   noticeTimer = window.setTimeout(() => { byId("notice").hidden = true; }, 5000);
 }
+function isRecord(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+function validState(result) {
+  return isRecord(result) && Array.isArray(result.tasks) && Array.isArray(result.entries) && Array.isArray(result.errors) && typeof result.token === "string" &&
+    result.tasks.every(task => isRecord(task) && ["id", "name", "project", "queue"].every(key => typeof task[key] === "string") && ["source_ids", "sources", "notes", "evidence", "cautions"].every(key => Array.isArray(task[key]))) && result.entries.every(isRecord);
+}
+function validCatalog(result) {
+  return isRecord(result) && Array.isArray(result.projects) && Array.isArray(result.errors) && result.projects.every(group =>
+    isRecord(group) && typeof group.name === "string" && Array.isArray(group.sessions) && group.sessions.every(session => isRecord(session) && typeof session.id === "string" && typeof session.title === "string"));
+}
 async function load() {
   const version = ++requestVersion;
   if (readController) readController.abort();
@@ -63,6 +136,7 @@ async function load() {
     const result = await response.json();
     if (!response.ok) throw new Error(result.error);
     if (version !== requestVersion) return false;
+    if (!validState(result)) throw new Error("任务数据格式不兼容，保留原界面");
     data = result;
     revealRestoredTask();
     render();
@@ -112,6 +186,9 @@ async function mutate(path, payload) {
   }
 }
 function render() {
+  const focusedListNode = Array.from(byId("task-list").querySelectorAll("button")).find(node => node === document.activeElement);
+  const focusedListTask = focusedListNode ? { id: focusedListNode.dataset.orderKey, action: focusedListNode.dataset.listAction } : null;
+  updateLayout();
   byId("page-title").textContent = catalogVisible ? "Claude Code" : inventoryVisible ? "已关联聊天" : "我的任务";
   byId("search").placeholder = catalogVisible ? "搜索项目、路径或对话内容" : "搜索任务";
   byId("claude-button").classList.toggle("selected", catalogVisible);
@@ -120,6 +197,7 @@ function render() {
   byId("inventory").hidden = !inventoryVisible;
   byId("claude-catalog").hidden = !catalogVisible;
   byId("queues").hidden = inventoryVisible || catalogVisible;
+  if (expandedView) applyAuxiliaryExpansion();
   if (!data) return;
   const search = (catalogVisible ? taskSearch : byId("search").value).trim().toLowerCase();
   const view = ManagerView.deriveView(data.tasks, { project, queue, search }, ManagerView.liveStatuses(activity, activityFailed));
@@ -129,6 +207,8 @@ function render() {
   byId("sync").textContent = `${following} 项跟进中 / ${data.tasks.length} 项任务　${lastSuccess ? `最近自动回读 ${dateText(lastSuccess)}` : "暂无自动回读记录"}${data.auto_review?.error ? ` · 检测异常：${data.auto_review.error}` : ""}`;
   byId("sync").title = `人工基线 ${data.analysis_date}；最近后台检测 ${dateText(data.auto_review?.checked_at)}。各任务已读位置独立记录，最近一次成功不代表全部同步。`;
   byId("scope").textContent = data.scope + (data.errors.length ? " 读取异常：" + data.errors.join("；") : "");
+  byId("sync-overview").textContent = `${following} 项跟进 / ${data.tasks.length} 项任务${data.auto_review?.error || data.errors.length ? " · 同步异常，查看详情" : ""}`;
+  if (data.auto_review?.error || data.errors.length) byId("system-details").open = true;
   byId("count-scope").textContent = `${queue}${search.trim() ? " · 搜索结果" : ""}`;
   byId("count-scope").title = "进行中优先，其余按最近结束时间倒序；缺少结束时间时按最近记录。排序不改变跟进状态。";
   byId("refresh").disabled = mutating;
@@ -178,28 +258,43 @@ function render() {
   byId("task-list").replaceChildren();
   if (!tasks.some(task => task.id === selected)) selected = tasks[0]?.id;
   for (const task of tasks) {
+    const row = element("article", undefined, "task-row" + (task.id === selected ? " selected" : ""));
+    row.dataset.orderKey = task.id;
     const button = element("button", undefined, "task" + (task.id === selected ? " selected" : ""));
     button.dataset.orderKey = task.id;
+    button.dataset.listAction = "select";
     const meta = element("div", undefined, "task-meta");
     meta.append(element("span", task.priority, "priority " + task.priority), activityBadge(task.source_ids));
-    button.append(meta, element("h3", task.name), element("p", task.stage));
+    button.title = task.name + "\n" + task.stage;
+    button.append(meta, element("h3", taskLabel(task)), element("p", task.stage, "task-stage"));
     const request = pendingRequest(task);
     if (request) {
-      const preview = element("p", "最新要求：" + (request.length > 100 ? request.slice(0, 100) + "…" : request), "review");
-      preview.title = "原文摘录，未交付：" + request;
+      const preview = element("p", "有新要求 · 尚未交付", "review pending-preview");
+      preview.title = "打开任务查看最新要求全文";
       button.append(preview);
+      button.append(element("p", "最新要求：" + request, "review list-request-full"));
     }
-    if (task.needs_review) button.append(element("span", task.auto_analysis?.label || "分析待更新", "review"));
-    button.onclick = () => { selected = task.id; render(); };
-    byId("task-list").append(button);
+    if (task.needs_review && (!request || ["failed", "retry"].includes(task.auto_analysis?.state))) button.append(element("span", task.auto_analysis?.label || "分析待更新", "review"));
+    button.onclick = () => showTask(task.id);
+    row.append(button);
+    if (task.queue !== "跟进中") {
+      const restore = element("button", "恢复跟进", "quick-follow");
+      restore.dataset.orderKey = task.id;
+      restore.dataset.listAction = "restore";
+      restore.setAttribute("aria-label", "恢复跟进：" + taskLabel(task));
+      restore.disabled = mutating;
+      restore.onclick = () => mutate("/api/queue", { task_id: task.id, queue: "跟进中" });
+      row.append(restore);
+    }
+    byId("task-list").append(row);
   }
   if (!tasks.length) byId("task-list").append(element("p", "这里暂无任务。可切换队列或清空搜索。", "empty"));
   const activeInput = document.activeElement;
   const editing = activeInput && activeInput.dataset.taskId === selected && activeInput.dataset.field && Array.from(byId("detail").querySelectorAll("*")).includes(activeInput);
   const selection = editing && typeof activeInput.selectionStart === "number" ? [activeInput.selectionStart, activeInput.selectionEnd] : null;
-  for (const node of byId("detail").querySelectorAll("details")) detailExpansion.set(node.dataset.key, node.open);
+  rememberDetails();
   renderDetail(tasks.find(task => task.id === selected));
-  for (const node of byId("detail").querySelectorAll("details")) node.open = Boolean(detailExpansion.get(node.dataset.key));
+  applyDetailExpansion();
   if (editing) {
     const input = Array.from(byId("detail").querySelectorAll("*")).find(node => node.dataset.field === activeInput.dataset.field);
     if (input) {
@@ -207,6 +302,7 @@ function render() {
       if (selection) input.setSelectionRange(...selection);
     }
   }
+  if (focusedListTask) Array.from(byId("task-list").querySelectorAll("button")).find(node => node.dataset.orderKey === focusedListTask.id && node.dataset.listAction === focusedListTask.action)?.focus({ preventScroll: true });
   renderActivity();
 }
 function pendingRequest(task) {
@@ -222,15 +318,19 @@ function renderDetail(task) {
   const meta = element("div", undefined, "detail-meta");
   meta.append(element("span", `${task.project} / ${task.priority}`, "tag"), activityBadge(task.source_ids), element("span", `当前队列：${task.queue}`, "tag"));
   const request = pendingRequest(task);
-  panel.append(meta, element("h2", task.name), element("p", (request ? "上轮进度：" : "") + task.stage, "stage"));
+  const title = element("h2", taskLabel(task));
+  title.setAttribute("tabindex", "-1");
+  panel.append(meta, title, element("p", (request ? "上轮进度：" : "") + task.stage, "stage"));
   if (request) {
-    const current = element("p", undefined, "review");
-    current.append(element("strong", "最新要求（未交付）："), element("span", request));
+    const current = disclosure(task.id + ":pending-request", "最新要求（未交付）· 展开原文", "review pending-request");
+    current.append(element("p", request));
     panel.append(current);
   }
   if (task.id !== "manager" && task.auto_analysis) {
     const through = task.auto_analysis.reviewed_through;
-    const label = element("p", (through ? `已分析至 ${dateText(through)} · ` : "") + task.auto_analysis.label, task.needs_review ? "review analysis-status" : "subtle analysis-status");
+    const label = disclosure(task.id + ":analysis-status", task.auto_analysis.state === "current" ? "摘要已同步" : task.auto_analysis.label, task.needs_review ? "review analysis-status" : "subtle analysis-status");
+    label.append(element("p", (through ? `已分析至 ${dateText(through)} · ` : "") + task.auto_analysis.label));
+    if (task.auto_analysis.error) label.append(element("p", task.auto_analysis.error, "review"));
     label.title = task.auto_analysis.error || "已分析位置与聊天运行状态分别记录。";
     panel.append(label);
     if (task.auto_analysis.state === "failed") {
@@ -243,14 +343,14 @@ function renderDetail(task) {
   const actions = element("div", undefined, "actions");
   for (const source of task.sources) {
     if (source.link && /^codex:\/\/threads\/[a-z0-9-]+$/.test(source.link)) {
-      const link = element("a", task.sources.length === 1 ? "打开聊天" : source.title, "open-chat");
+      const link = element("a", task.sources.length === 1 ? "打开聊天" : source.title, "open-chat primary");
       link.href = source.link;
       actions.append(link);
     }
   }
   for (const [target, label] of [["已完成", "我确认结项"], ["跟进中", "恢复跟进"], ["暂不跟进", "暂不跟进"]]) {
     if (target === task.queue) continue;
-    const button = element("button", label, target === "已完成" ? "primary" : "");
+    const button = element("button", label);
     button.disabled = mutating;
     button.onclick = () => { if (target !== "已完成" || window.confirm("只将本总管任务标记为已完成；原聊天保持不变。确认结项？")) mutate("/api/queue", { task_id: task.id, queue: target }); };
     actions.append(button);
@@ -271,7 +371,9 @@ function renderDetail(task) {
         item.append(element("strong", point.label + "："), element("span", point.text));
         points.append(item);
       }
-      next.append(summary, points);
+      const steps = disclosure(task.id + ":next-steps:" + JSON.stringify(plan), `查看步骤（${plan.points.length}）`, "next-details", importantPoints(plan.points));
+      steps.append(points);
+      next.append(summary, steps);
     } else {
       next.append(element("p", "下一步尚未整理成短要点。", "next-summary"));
       if (task.next) {
@@ -299,8 +401,12 @@ function renderDetail(task) {
           item.append(element("strong", point.label + "："), element("span", point.text));
           points.append(item);
         }
-        confirmation.append(points);
+        const essential = importantPoints(brief.points);
+        const conditions = disclosure(task.id + ":confirmation-points:" + JSON.stringify(brief), `查看条件（${brief.points.length}）`, "confirmation-details", essential);
+        conditions.append(points);
+        confirmation.append(conditions);
       }
+      else if (/^(暂无(明确)?待确认事项|无待确认事项|没有待确认事项)[。.!！]?$/.test(brief.summary.trim())) confirmation.classList.toggle("empty-confirmation", true);
     } else {
       confirmation.append(element("p", "待确认内容尚未整理成短要点。", "confirmation-summary"));
       if (task.blocker) {
@@ -325,7 +431,8 @@ function renderDetail(task) {
     branches.append(list);
     panel.append(branches);
   }
-  panel.append(element("h3", "切回提醒"));
+  if (task.notes.length) panel.append(element("h3", "切回提醒"));
+  const completedNotes = disclosure(task.id + ":completed-notes", `已处理提醒（${task.notes.filter(note => note.done).length}）`, "completed-notes");
   for (const note of task.notes) {
     const node = element("div", undefined, "note" + (note.done ? " done" : ""));
     node.append(element("span", (note.pinned ? "置顶 · " : "") + note.text));
@@ -336,8 +443,10 @@ function renderDetail(task) {
       button.onclick = () => mutate("/api/note-state", { task_id: task.id, note_id: note.id, field, value: !Boolean(note[field]) });
       node.append(button);
     }
-    panel.append(node);
+    if (note.done) completedNotes.append(node);
+    else panel.append(node);
   }
+  if (task.notes.some(note => note.done)) panel.append(completedNotes);
   const form = element("form", undefined, "note-form");
   const input = element("textarea");
   input.dataset.taskId = task.id;
@@ -353,11 +462,14 @@ function renderDetail(task) {
   save.disabled = mutating;
   form.append(input, save);
   form.onsubmit = event => { event.preventDefault(); if (input.value.trim()) mutate("/api/notes", { task_id: task.id, text: input.value.trim() }); };
-  panel.append(form);
+  const composer = disclosure(task.id + ":note-compose", "＋ 添加切回提醒", "note-compose", Boolean(drafts.get(task.id)));
+  composer.append(form);
+  panel.append(composer);
   panel.append(renderTimeline(task));
   const analysis = element("details", undefined, "analysis-detail");
   analysis.dataset.key = task.id + ":analysis";
   analysis.append(element("summary", "完整分析与依据"), element("p", `分析基线 ${data.analysis_date}；${task.confidence}`, "confidence"));
+  analysis.append(element("h3", "原任务名称"), element("p", task.name));
   for (const [label, key] of [["目标", "goal"], ["进展", "progress"], ["待确认", "blocker"], ["建议下一步", "next"]]) {
     analysis.append(element("h3", label), element("p", task[key]));
   }
@@ -473,7 +585,10 @@ function timelineNode(task, event) {
   meta.append(time, element("span", event.kind), element("span", event.focus || "未分类"));
   const heading = element("h4");
   heading.append(element("strong", event.summary || event.title));
-  node.append(heading, meta);
+  const entry = disclosure(task.id + ":event:" + event.id, "", "timeline-entry");
+  const entrySummary = entry.querySelector("summary");
+  entrySummary.append(heading, element("span", event.occurred_at.slice(0, 10), "timeline-date"));
+  entry.append(meta);
   const points = event.points || [];
   if (points.length) {
     const list = element("ul", undefined, "timeline-points");
@@ -482,8 +597,8 @@ function timelineNode(task, event) {
       item.append(element("strong", point.label + "："), element("span", point.text));
       list.append(item);
     }
-    node.append(list);
-  } else node.append(element("p", event.detail, "timeline-outcome"));
+    entry.append(list);
+  } else entry.append(element("p", event.detail, "timeline-outcome"));
   const evidence = element("details", undefined, "timeline-evidence");
   evidence.dataset.key = task.id + ":milestone:" + event.id;
   evidence.append(element("summary", { review: "原文与依据", manual: "补记原文", queue: "操作记录" }[event.origin] || "原文与依据"));
@@ -498,7 +613,8 @@ function timelineNode(task, event) {
       evidence.append(link);
     } else evidence.append(element("p", reference.source_id, "subtle"));
   }
-  node.append(evidence);
+  entry.append(evidence);
+  node.append(entry);
   return node;
 }
 function activityBadge(identities) {
@@ -541,8 +657,9 @@ function renderActivity() {
   const recent = age >= -5000 && age < 25000;
   const checked = activity ? new Date(activity.checked_at).toLocaleTimeString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "";
   const connected = recent && !activityFailed && activity?.gateway?.connected;
-  byId("activity-sync").textContent = data?.demo ? "演示模式 · 虚构内容 · 未读取本机聊天" : activityFailed || (activity && !recent) ? "状态同步中断 · 正在重连" : activity ? `${connected ? "猫老大已连接 · 实时订阅" : "猫老大未连接 · 仅本机记录"} · ${checked}${activity.errors.length ? " · 部分来源不可用" : ""}` : "正在连接猫老大…";
+  byId("activity-sync").textContent = data?.demo ? "演示模式 · 虚构内容" : activityFailed || (activity && !recent) ? "状态同步中断 · 正在重连" : activity ? `${connected ? "猫老大已连接 · 实时订阅" : "猫老大未连接 · 仅本机记录"}${activity.errors.length ? " · 部分来源不可用" : ""}` : "正在连接猫老大…";
   byId("activity-sync").title = connected ? "Codex 与 Claude 共用猫老大增量订阅；仅反映模型请求，不代表整个任务完成。" : activity?.gateway?.error || "猫老大不可用时不会继续显示旧的实时请求。";
+  byId("activity-info").textContent = data?.demo ? "虚构内容，不读取本机聊天、不连接猫老大、不调用模型。" : `${byId("activity-sync").title} 最近检查：${checked || "暂无"}。${activity?.errors?.join("；") || ""}`;
   const live = byId("claude-live");
   const liveRequests = connected ? activity.live_requests || [] : [];
   const liveKey = JSON.stringify([Boolean(connected), liveRequests, catalogSignature]);
@@ -554,7 +671,9 @@ function renderActivity() {
       const session = catalog?.projects.flatMap(project => project.sessions).find(session => session.id === request.source_id);
       live.append(element("p", `${session?.title || request.folder || "尚未落盘的聊天"} · ${request.model || "模型未记录"} · ${request.label}${request.source_id ? "" : "（未绑定会话，不关联到项目）"}`));
     }
-    live.append(element("p", "状态跟随猫老大；历史内容按需检索。没有模型请求，也可能正在执行工具或等待输入。", "subtle"));
+    const explanation = element("details");
+    explanation.append(element("summary", "状态含义"), element("p", "状态跟随猫老大；历史内容按需检索。没有模型请求，也可能正在执行工具或等待输入。", "subtle"));
+    live.append(explanation);
   }
   const statuses = ManagerView.liveStatuses(activity, activityFailed);
   refreshOrder(statuses);
@@ -585,7 +704,7 @@ function startActivity() {
       if (activityStream !== stream) return;
       try {
         const result = JSON.parse(event.data);
-        if (!result || !result.statuses || !Array.isArray(result.errors) || !Number.isFinite(Date.parse(result.checked_at))) throw new Error("状态格式不兼容");
+        if (!isRecord(result) || !isRecord(result.statuses) || !Object.values(result.statuses).every(isRecord) || !Array.isArray(result.errors) || !Number.isFinite(Date.parse(result.checked_at)) || (result.live_requests != null && (!Array.isArray(result.live_requests) || !result.live_requests.every(isRecord)))) throw new Error("状态格式不兼容");
         activity = result;
         activityFailed = false;
         activityReceivedAt = Date.now();
@@ -616,6 +735,7 @@ async function loadCatalog() {
     const result = await response.json();
     if (!response.ok) throw new Error(result.error);
     if (version !== catalogVersion) return;
+    if (!validCatalog(result)) throw new Error("检索数据格式不兼容");
     catalog = result;
     const signature = JSON.stringify([query, result.projects, result.project_count, result.session_count, result.matched_count, result.errors, result.available]);
     if (signature !== catalogSignature) {
@@ -632,13 +752,17 @@ function updateCatalogSummary() {
   byId("claude-summary").textContent = `${catalog.project_count} 个项目 / ${catalog.session_count} 条聊天，匹配 ${catalog.matched_count} 条。历史按需检索 · 状态实时订阅` + (catalog.errors.length ? ` ${catalog.errors.length} 处读取异常：${catalog.errors.join("；")}` : "");
 }
 function renderCatalog() {
-  const expanded = new Set(Array.from(byId("claude-results").querySelectorAll("details[open]")).map(node => node.dataset.key));
+  rememberCatalog();
   byId("claude-results").replaceChildren();
   updateCatalogSummary();
   for (const project of ManagerView.sortCatalog(catalog.projects, ManagerView.liveStatuses(activity, activityFailed))) {
     const section = element("section", undefined, "catalog-project");
     section.dataset.orderKey = project.id || project.path || project.name;
-    section.append(element("h2", `${project.name} (${project.sessions.length}/${project.session_count})`), element("p", project.path || "项目目录未记录", "catalog-path"));
+    section.append(element("h2", `${project.name} (${project.sessions.length}/${project.session_count})`));
+    const location = element("details", undefined, "catalog-location");
+    location.dataset.key = "location:" + section.dataset.orderKey;
+    location.append(element("summary", "项目路径"), element("p", project.path || "项目目录未记录", "catalog-path"));
+    section.append(location);
     for (const session of project.sessions) {
       const row = element("article", undefined, "session");
       row.dataset.orderKey = session.id;
@@ -648,7 +772,6 @@ function renderCatalog() {
       heading.append(element("strong", session.title), activityBadge([session.id]), updated);
       const resume = element("details");
       resume.dataset.key = session.id;
-      resume.open = expanded.has(session.id);
       resume.append(element("summary", "继续此聊天"), element("p", "在终端执行以下命令；不会由总管自动运行。", "subtle"), element("pre", session.resume_command), element("p", "对话片段（非进度分析）", "subtle"), element("pre", session.preview));
       row.append(heading, element("p", session.preview, "session-preview"), resume);
       section.append(row);
@@ -656,6 +779,7 @@ function renderCatalog() {
     byId("claude-results").append(section);
   }
   if (!catalog.projects.length) byId("claude-results").append(element("p", catalog.available ? "没有匹配的聊天。试试项目名、路径或对话关键词。" : "未找到本机 Claude Code 项目目录。", "empty"));
+  applyCatalogExpansion();
   renderActivity();
 }
 byId("search").oninput = () => {
@@ -687,6 +811,18 @@ byId("refresh").onclick = async () => {
   if (!activityStream) startActivity();
 };
 byId("auto-review-toggle").onclick = () => data && mutate("/api/auto-review", { enabled: !data.auto_review?.enabled });
+byId("display-mode").onclick = () => {
+  rememberDetails();
+  rememberCatalog();
+  const preferences = expandedView ? expandedAuxiliary : auxiliaryExpansion;
+  for (const identity of auxiliaryPanels) preferences.set(identity, byId(identity).open);
+  expandedView = !expandedView;
+  try { window.localStorage?.setItem(displayPreference, expandedView ? "expanded" : "compact"); } catch (error) {}
+  updateLayout();
+  applyDetailExpansion();
+  applyCatalogExpansion();
+  applyAuxiliaryExpansion();
+};
 load();
 startActivity();
 window.setInterval(() => { if (!document.hidden && !mutating && !pending) load(); }, 15000);

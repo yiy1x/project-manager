@@ -75,16 +75,23 @@ class RouteFeed:
         with self.condition:
             self.snapshot = snapshot
             self.received_at = time.monotonic()
-            for channel in self.subscribers:
+            self.broadcast(snapshot)
+
+    def notify(self):
+        with self.condition:
+            self.broadcast(self.current())
+
+    def broadcast(self, snapshot):
+        for channel in self.subscribers:
+            try:
+                channel.put_nowait(snapshot)
+            except queue.Full:
                 try:
-                    channel.put_nowait(snapshot)
-                except queue.Full:
-                    try:
-                        while True:
-                            channel.get_nowait()
-                    except queue.Empty:
-                        pass
-                    channel.put_nowait(snapshot)
+                    while True:
+                        channel.get_nowait()
+                except queue.Empty:
+                    pass
+                channel.put_nowait(snapshot)
 
     def run(self):
         state = RouteState()

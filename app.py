@@ -27,7 +27,7 @@ ROOT = ASSETS / "data"
 DATABASE = ROOT / "总管.sqlite3"
 LOCK = threading.RLock()
 TOKEN = secrets.token_urlsafe(32)
-LAST_SCAN = 0.0
+LAST_SCAN = None
 REVIEWER = None
 DEMO = False
 
@@ -44,6 +44,7 @@ def database():
 
 
 def initialize():
+    global LAST_SCAN
     initialize_data(ROOT, DEMO)
     with database() as connection:
         connection.executescript("CREATE TABLE IF NOT EXISTS snapshot (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL); CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, queue TEXT NOT NULL DEFAULT '跟进中'); CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, task_id TEXT NOT NULL, text TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0, done INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, task_id TEXT, action TEXT NOT NULL, created_at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS baselines (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL);")
@@ -51,6 +52,7 @@ def initialize():
         connection.execute("CREATE TABLE IF NOT EXISTS milestones (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, payload TEXT NOT NULL)")
         auto_review.initialize(connection)
     DATABASE.chmod(0o600)
+    LAST_SCAN = None
 
 
 def allowed_sources():
@@ -66,7 +68,7 @@ def allowed_sources():
 def refresh(force=False):
     global LAST_SCAN
     with LOCK:
-        if not force and time.monotonic() - LAST_SCAN < 15:
+        if not force and LAST_SCAN is not None and time.monotonic() - LAST_SCAN < 15:
             return
         allowed = allowed_sources()
         snapshot = demo.snapshot() if DEMO else collect(allowed_ids=allowed)
@@ -78,10 +80,12 @@ def refresh(force=False):
                     if allowed is not None and entry["id"] not in allowed:
                         continue
                     current = present.get(entry["id"])
-                    if current is None or (entry["category"] == "聊天" and current["category"] != "聊天"):
+                    if current is None or current.get("source_stale") or (entry["category"] == "聊天" and current["category"] != "聊天"):
                         if current:
                             entry.update({key: current[key] for key in ("route", "route_evidence") if key in current})
                         entry["source_stale"] = True
+                        entry["saved_turn_status"] = {}
+                        entry["runtime"] = "当前记录不可读；保留历史内容，当前状态待核验"
                         entry.setdefault("missing_since_scan", snapshot["scanned_at"])
                         present[entry["id"]] = entry
                 snapshot["entries"] = list(present.values())
@@ -136,7 +140,7 @@ def export_bundle():
         data.pop("token", None)
         (ROOT / "全量台账.json").write_text(json.dumps(data, ensure_ascii=False, indent=2))
         export_report(data)
-    FEED.publish(FEED.current())
+    FEED.notify()
 
 
 def set_auto_review(enabled):
@@ -154,7 +158,7 @@ def set_auto_review(enabled):
         if not enabled:
             REVIEWER.runner.cancel()
         REVIEWER.wake.set()
-    FEED.publish(FEED.current())
+    FEED.notify()
 
 
 def export_report(data):

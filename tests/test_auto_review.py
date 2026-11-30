@@ -1,6 +1,8 @@
 import copy
 import json
+import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -96,6 +98,60 @@ class CompletionReaderTests(unittest.TestCase):
         source = read_source("codex:tracked", self.home)
         self.assertEqual(len(source["messages"]), 2)
         self.assertNotIn("秘密", json.dumps(source, ensure_ascii=False))
+
+    def test_missing_message_ids_use_distinct_ordinals_without_dropping_final(self):
+        self.records[2]["payload"]["item"].pop("id")
+        self.records[3]["payload"]["item"].pop("id")
+        self.write()
+        source = read_source("codex:tracked", self.home)
+        self.assertTrue(source["completed"])
+        self.assertEqual([message["message_id"] for message in source["messages"]], ["ordinal:2", "ordinal:3"])
+
+    def test_malformed_record_and_metadata_fail_with_validation_error(self):
+        original = copy.deepcopy(self.records)
+        for record in ({"type": "event_msg", "payload": None}, self.event(7, "item_completed", item=None), self.event(8, "item_completed", item={"type": "AgentMessage", "content": 42})):
+            self.records = original + [record]
+            self.write()
+            with self.assertRaises(ValueError):
+                read_source("codex:tracked", self.home)
+        for header in ([], {"type": "session_meta", "payload": None}):
+            self.records = [header, *original[1:]]
+            self.write()
+            with self.assertRaises(ValueError):
+                read_source("codex:tracked", self.home)
+
+    @unittest.skipUnless(shutil.which("zstd"), "compressed rollout support needs zstd")
+    def test_archive_preserves_completion_fingerprint_and_logical_evidence_path(self):
+        expected = read_source("codex:tracked", self.home)
+        compressed = subprocess.check_output([shutil.which("zstd"), "-q", "-c"], input=self.path.read_bytes())
+        archive = self.path.with_suffix(".jsonl.zst")
+        archive.write_bytes(compressed)
+        self.path.unlink()
+        actual = read_source("codex:tracked", self.home)
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual["record_path"], str(self.path))
+        self.assertFalse(self.path.exists())
+        self.assertEqual(archive.read_bytes(), compressed)
+
+    @unittest.skipUnless(shutil.which("zstd"), "compressed rollout support needs zstd")
+    def test_archive_offset_uses_uncompressed_bytes_and_keeps_completed_prefix(self):
+        self.records = [self.records[0], {"type": "response_item", "payload": "ignored-tool-data" * 1000}]
+        self.write()
+        offset = self.path.stat().st_size
+        self.records.extend([self.event(1, "task_started", turn_id="turn-one", started_at=1794535800), self.message(2, "UserMessage", "已完成的请求"), self.message(3, "AgentMessage", "最终结果", phase="final_answer"), self.event(4, "task_complete", turn_id="turn-one", completed_at=1794535900), self.event(5, "task_started", turn_id="turn-two", started_at=1794536000), self.message(6, "UserMessage", "尚在进行")])
+        self.write()
+        with sqlite3.connect(self.home / ".codex/thread_history_1.sqlite") as connection:
+            connection.execute("UPDATE thread_turns SET rollout_byte_offset=?", (offset,))
+        expected = read_source("codex:tracked", self.home)
+        archive = self.path.with_suffix(".jsonl.zst")
+        archive.write_bytes(subprocess.check_output([shutil.which("zstd"), "-q", "-c"], input=self.path.read_bytes()))
+        self.assertGreater(offset, archive.stat().st_size)
+        self.path.unlink()
+        actual = read_source("codex:tracked", self.home)
+        self.assertEqual(actual, expected)
+        self.assertFalse(actual["completed"])
+        self.assertTrue(actual["completed_prefix"]["completed"])
+        self.assertEqual(actual["completed_prefix"]["turn_key"], "turn-one")
 
 
 class ExecutionQueueTests(unittest.TestCase):
@@ -233,6 +289,60 @@ class ExecutionQueueTests(unittest.TestCase):
         self.service.process_one()
         self.runner.assert_not_called()
         self.assertEqual(self.jobs()[0]["status"], "superseded")
+
+    def test_restoring_paused_task_requeues_superseded_unreviewed_turn(self):
+        self.service.scan()
+        self.due()
+        with self.service.connect() as connection:
+            connection.execute("INSERT INTO tasks VALUES ('task','暂不跟进')")
+        self.service.process_one()
+        self.assertEqual(self.jobs()[0]["status"], "superseded")
+        with self.service.connect() as connection:
+            connection.execute("UPDATE tasks SET queue='跟进中' WHERE id='task'")
+        self.service.scan()
+        self.assertEqual(self.jobs()[0]["status"], "queued")
+        self.due()
+        self.assertTrue(self.service.process_one())
+        self.assertEqual(self.jobs()[0]["status"], "completed")
+        self.runner.assert_called_once()
+
+    def test_revoked_source_of_multi_source_task_is_not_sent_to_model(self):
+        self.task["source_ids"].append("codex:still-allowed")
+        self.write("analysis.json", {"tasks": [self.task]})
+        self.service.scan()
+        self.due()
+        self.write("tracking.json", {"mode": "allowlist", "source_ids": ["codex:still-allowed"]})
+        self.service.process_one()
+        self.runner.assert_not_called()
+        self.assertEqual(self.jobs()[0]["status"], "superseded")
+
+    def test_manual_change_before_execution_does_not_send_outdated_context(self):
+        self.service.scan()
+        self.due()
+        self.write("analysis.json", {"tasks": [{**self.task, "progress": "新人工结论"}]})
+        self.service.process_one()
+        self.runner.assert_not_called()
+        self.assertEqual(self.jobs()[0]["status"], "superseded")
+        self.service.scan()
+        self.assertEqual(self.jobs()[0]["status"], "queued")
+        self.assertEqual(json.loads(self.jobs()[0]["payload"])["packet"]["task"]["progress"], "新人工结论")
+
+    def test_disable_during_source_read_prevents_model_call(self):
+        self.service.scan()
+        self.due()
+        def read_and_disable(identity):
+            self.write("analysis_settings.json", {"enabled": False})
+            return copy.deepcopy(self.source)
+        self.reader.side_effect = read_and_disable
+        self.service.process_one()
+        self.runner.assert_not_called()
+        self.assertEqual(self.jobs()[0]["status"], "superseded")
+
+    def test_malformed_reader_record_is_reported_without_aborting_other_scans(self):
+        self.reader.side_effect = ValueError("聊天事件内容格式不合法")
+        self.service.scan()
+        self.assertIn("格式不合法", self.service.error)
+        self.runner.assert_not_called()
 
     def test_completed_previous_turn_can_run_while_next_turn_is_active(self):
         completed = copy.deepcopy(self.source)
@@ -419,4 +529,12 @@ class RunnerSafetyTests(unittest.TestCase):
             for field, value in (("poll_seconds", float("nan")), ("timeout_seconds", float("inf")), ("max_attempts", 2.5), ("max_attempts", 11), ("max_input_chars", True)):
                 (root / "analysis_settings.json").write_text(json.dumps({field: value}))
                 with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    auto_review.settings(root)
+
+    def test_non_object_settings_return_validation_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for payload in ([], None, 42, "text"):
+                (root / "analysis_settings.json").write_text(json.dumps(payload))
+                with self.assertRaises(ValueError):
                     auto_review.settings(root)

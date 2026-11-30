@@ -5,6 +5,7 @@ from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from configuration import source_home
+from rollout_io import logical_path, message_text, open_rollout, resolve_rollout
 
 from sources import TIMEZONE, human_message, read_database, safe_text, text_of
 
@@ -12,11 +13,6 @@ from sources import TIMEZONE, human_message, read_database, safe_text, text_of
 def fingerprint(messages):
     dialogue = [{"role": message["role"], "text": message["text"]} for message in messages]
     return hashlib.sha256(json.dumps(dialogue, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-
-
-def message_text(item):
-    content = item.get("content", [])
-    return item.get("text") or (content if isinstance(content, str) else "\n".join(part.get("text", "") for part in content if isinstance(part, dict) and str(part.get("type", "text")).lower() in ("text", "input_text", "output_text")))
 
 
 def date_text(value):
@@ -33,7 +29,7 @@ def read_tail(path, offset, signature):
     turn = {}
     last_completed = {}
     seen = set()
-    with path.open("rb") as stream:
+    with open_rollout(path) as stream:
         stream.seek(offset)
         for line in stream:
             if not line.endswith(b"\n"):
@@ -42,6 +38,8 @@ def read_tail(path, offset, signature):
             if not isinstance(record, dict) or record.get("type") != "event_msg":
                 continue
             payload = record.get("payload", {})
+            if not isinstance(payload, dict):
+                raise ValueError("聊天事件内容格式不合法")
             kind = payload.get("type")
             if kind == "task_started":
                 turn = {"turn_id": payload.get("turn_id"), "status": "inProgress", "started_at": payload.get("started_at"), "completed_at": None}
@@ -54,19 +52,26 @@ def read_tail(path, offset, signature):
             if kind != "item_completed":
                 continue
             item = payload.get("item", {})
-            if item.get("type") not in ("UserMessage", "AgentMessage", "userMessage", "agentMessage") or item.get("id") in seen:
-                continue
-            seen.add(item.get("id"))
-            text = message_text(item)
-            if not isinstance(text, str) or not text.strip() or text.startswith("[external_agent_tool_") or text == "<EXTERNAL SESSION IMPORTED>":
+            if not isinstance(item, dict):
+                raise ValueError("聊天消息事件格式不合法")
+            if item.get("type") not in ("UserMessage", "AgentMessage", "userMessage", "agentMessage"):
                 continue
             ordinal = record.get("ordinal")
             if type(ordinal) is not int:
                 raise ValueError("聊天事件缺少消息序号")
+            message_id = item.get("id") or "ordinal:" + str(ordinal)
+            if not isinstance(message_id, str):
+                raise ValueError("聊天消息ID格式不合法")
+            if message_id in seen:
+                continue
+            seen.add(message_id)
+            text = message_text(item)
+            if not isinstance(text, str) or not text.strip() or text.startswith("[external_agent_tool_") or text == "<EXTERNAL SESSION IMPORTED>":
+                continue
             role = "user" if item["type"].lower() == "usermessage" else "assistant"
             if role == "user" and turn.get("status") == "completed":
                 turn = {"turn_id": None, "status": "inProgress", "completed_at": None}
-            messages.append({"ordinal": ordinal, "message_id": item.get("id", str(ordinal)), "role": role, "text": text, "phase": item.get("phase"), "occurred_at": date_text(record.get("timestamp")), "turn_id": turn.get("turn_id"), "record_path": str(path)})
+            messages.append({"ordinal": ordinal, "message_id": message_id, "role": role, "text": text, "phase": item.get("phase"), "occurred_at": date_text(record.get("timestamp")), "turn_id": turn.get("turn_id"), "record_path": logical_path(path)})
     stat = path.stat()
     if (stat.st_ino, stat.st_mtime_ns, stat.st_size) != signature:
         raise ValueError("聊天记录正在变化，稍后重新读取")
@@ -86,12 +91,13 @@ def read_source(identity, home=None):
         if not source or not indexed:
             raise ValueError("未找到可确认的聊天轮次")
         indexed = dict(indexed)
-        path = Path(source["rollout_path"])
+        path = resolve_rollout(source["rollout_path"])
         stat = path.stat()
-        with path.open() as stream:
+        with open_rollout(path) as stream:
             header = json.loads(stream.readline())
-        metadata = header.get("payload", {})
-        if header.get("type") != "session_meta" or metadata.get("id", metadata.get("session_id")) != native_id:
+            content_size = stream.seek(0, 2)
+        metadata = header.get("payload", {}) if isinstance(header, dict) else None
+        if not isinstance(metadata, dict) or header.get("type") != "session_meta" or metadata.get("id", metadata.get("session_id")) != native_id:
             raise ValueError("聊天文件身份不匹配")
         created = datetime.fromisoformat(str(metadata.get("timestamp", header.get("timestamp"))).replace("Z", "+00:00")).timestamp()
         replacement = created > (indexed.get("started_at") or 0)
@@ -99,7 +105,7 @@ def read_source(identity, home=None):
         tail_start = dict(completed_index) if completed_index and not replacement else indexed
         boundary = header.get("ordinal") if replacement else tail_start["rollout_ordinal"]
         offset = 0 if replacement else tail_start.get("rollout_byte_offset", 0)
-        if type(boundary) is not int or type(offset) is not int or boundary < 0 or not 0 <= offset <= stat.st_size:
+        if type(boundary) is not int or type(offset) is not int or boundary < 0 or not 0 <= offset <= content_size:
             raise ValueError("聊天轮次位置不合法")
         tail, actual = read_tail(path, offset, (stat.st_ino, stat.st_mtime_ns, stat.st_size))
         messages = []
@@ -107,7 +113,9 @@ def read_source(identity, home=None):
             if row["rollout_ordinal"] >= boundary:
                 continue
             item = json.loads(row["item_json"])
-            text = item.get("text") or text_of(item.get("content"))
+            if not isinstance(item, dict):
+                raise ValueError("聊天索引消息格式不合法")
+            text = message_text(item)
             if text.startswith("[external_agent_tool_") or text == "<EXTERNAL SESSION IMPORTED>":
                 continue
             messages.append({"ordinal": row["rollout_ordinal"], "message_id": item.get("id", row["item_id"]), "role": "user" if item["type"] == "userMessage" else "assistant", "text": text, "phase": item.get("phase"), "occurred_at": date_text(row["created_at_ms"]), "turn_id": row["turn_id"], "record_path": ""})
@@ -124,7 +132,7 @@ def read_source(identity, home=None):
             turn = actual
         final = [message for message in messages if message["role"] == "assistant" and message["phase"] == "final_answer" and message["turn_id"] == turn.get("turn_id")]
         complete = turn.get("status") == "completed" and bool(turn.get("completed_at")) and bool(final)
-        source = {"source_id": identity, "messages": messages, "fingerprint": fingerprint(messages), "turn_key": turn.get("turn_id") or "", "status": turn.get("status", "unknown"), "completed": complete, "completed_at": date_text(turn.get("completed_at")), "record_path": str(path)}
+        source = {"source_id": identity, "messages": messages, "fingerprint": fingerprint(messages), "turn_key": turn.get("turn_id") or "", "status": turn.get("status", "unknown"), "completed": complete, "completed_at": date_text(turn.get("completed_at")), "record_path": logical_path(path)}
         previous = actual.get("last_completed")
         if not complete and previous:
             reviewed = messages[:prefix_count + previous["count"]]

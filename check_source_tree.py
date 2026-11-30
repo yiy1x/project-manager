@@ -25,7 +25,7 @@ def path_error(name, mode="100644"):
         return "运行数据或备份目录不可提交"
     if filename in PRIVATE_FILES or filename == ".env" or filename.startswith((".env.", ".analysis-settings-", ".tracking-")):
         return "私人配置、分析或凭据文件不可提交"
-    if re.search(r"\.(?:sqlite\w*|db)(?:-(?:wal|shm|journal))?$|\.(?:jsonl|log|pem|key|p12|pfx|zip|gz|pyc)$", filename):
+    if re.search(r"\.(?:sqlite\w*|db)(?:-(?:wal|shm|journal))?$|\.(?:jsonl|zst|log|pem|key|p12|pfx|zip|gz|pyc)$", filename):
         return "数据库、会话、日志、密钥或打包文件不可提交"
     return None
 

@@ -49,13 +49,14 @@ function snapshot(petQueue = "跟进中") {
   };
 }
 
-function harness() {
+function harness(options = { view: "compact" }) {
   const nodes = new Map();
   const requests = [];
   const timers = new Map();
   const intervals = [];
   const streams = [];
   const listeners = {};
+  const storage = new Map(Object.entries({ ...(options.view === "compact" ? { "manager-display-mode-v2": "compact" } : {}), ...options.storage }));
   let nextTimer = 0;
   const document = {
     activeElement: null,
@@ -65,7 +66,8 @@ function harness() {
     getElementById: identity => nodes.get(identity),
     querySelectorAll: selector => [...nodes.values()].flatMap(node => node.querySelectorAll(selector)),
   };
-  for (const identity of ["search", "notice", "date", "highlight", "sync", "scope", "count-scope", "refresh", "queues", "projects", "workspace", "inventory", "coverage", "inventory-rows", "task-list", "detail", "inventory-button", "claude-button", "page-title", "activity-sync", "claude-catalog", "claude-summary", "claude-results", "claude-live", "auto-review-toggle"]) {
+  document.body = new Element("body", document);
+  for (const identity of ["search", "notice", "date", "highlight", "sync", "sync-overview", "system-details", "connection-details", "sort-details", "scope", "count-scope", "refresh", "queues", "projects", "workspace", "inventory", "coverage", "inventory-rows", "task-list", "detail", "inventory-button", "claude-button", "page-title", "activity-sync", "activity-info", "claude-catalog", "claude-summary", "claude-results", "claude-live", "auto-review-toggle", "navigation-toggle", "display-mode"]) {
     nodes.set(identity, document.createElement(identity === "search" ? "input" : "div"));
   }
   for (const queue of ["跟进中", "已完成", "暂不跟进"]) {
@@ -75,6 +77,10 @@ function harness() {
   }
   const context = vm.createContext({
     document, AbortController, crypto,
+    localStorage: { getItem: key => { if (options.storageUnavailable) throw new Error("unavailable"); return storage.get(key); }, setItem: (key, value) => { if (options.storageUnavailable) throw new Error("unavailable"); storage.set(key, value); } },
+    matchMedia: () => ({ matches: Boolean(options.narrow) }),
+    scrollY: 0,
+    scrollTo: value => { context.scrollY = value.top; },
     EventSource: class {
       constructor(path) { this.path = path; this.listeners = {}; this.closed = false; streams.push(this); }
       addEventListener(name, callback) { this.listeners[name] = callback; }
@@ -96,8 +102,8 @@ function harness() {
     return button ? Number(button.querySelector("small").textContent) : null;
   };
   const queueButton = queue => node("queues").children.find(button => button.dataset.queue === queue);
-  const selectPet = () => node("task-list").children.find(button => button.querySelector("h3")?.textContent === "pet").onclick();
-  return { context, node, requests, intervals, timers, streams, listeners, sidebarCount, queueButton, selectPet };
+  const selectPet = () => node("task-list").querySelectorAll(".task").find(button => button.querySelector("h3")?.textContent === "pet").onclick();
+  return { context, node, requests, intervals, timers, streams, listeners, sidebarCount, queueButton, selectPet, storage };
 }
 
 const settle = () => new Promise(resolveTick => setImmediate(resolveTick));
@@ -341,7 +347,7 @@ test("提醒草稿、焦点、选区、展开状态在刷新与切换任务后�
   assert.equal(page.context.document.activeElement, refreshed);
   assert.deepEqual([refreshed.selectionStart, refreshed.selectionEnd], [1, 3]);
   assert.equal(page.node("detail").querySelector("details").open, true);
-  page.node("task-list").children[0].onclick();
+  page.node("task-list").children[0].querySelector(".task").onclick();
   assert.equal(page.node("detail").querySelector("textarea").value, "");
   page.selectPet();
   assert.equal(page.node("detail").querySelector("textarea").value, "未保存草稿");
@@ -394,7 +400,7 @@ test("时间线默认最近四项，旧节点可展开，按关注点筛选并�
   assert.equal(page.node("detail").querySelector(".timeline-filter").value, "验证入口");
   assert.equal(page.node("detail").querySelector(".timeline-evidence").open, true);
   page.selectPet();
-  page.node("task-list").children[0].onclick();
+  page.node("task-list").children[0].querySelector(".task").onclick();
   assert.equal(page.node("detail").querySelector(".timeline-filter").value, "验证入口");
   assert.equal(page.node("detail").querySelector(".timeline-evidence").open, true);
 });
@@ -424,7 +430,7 @@ test("时间线和提醒草稿独立，多字段焦点、选区和展开状态�
   assert.equal(page.node("detail").querySelector(".timeline-add").open, true);
   page.selectPet();
   assert.equal(timelineInput(page, "title").value, "");
-  page.node("task-list").children[0].onclick();
+  page.node("task-list").children[0].querySelector(".task").onclick();
   assert.equal(timelineInput(page, "title").value, "第一部分代码");
   assert.equal(page.node("detail").querySelector(".timeline-add").open, true);
 });
@@ -493,8 +499,9 @@ test("时间线先显示加粗短结论和分项短句，长原文只放折叠�
   page.requests[0].respond(updated);
   await settle();
   const node = page.node("detail").querySelector(".timeline-node");
-  assert.equal(node.children[0].tagName, "h4");
-  assert.equal(node.children[0].querySelector("strong").textContent, "程序通过，面板待验");
+  assert.equal(node.children[0].tagName, "details");
+  assert.equal(node.children[0].open, false);
+  assert.equal(node.children[0].querySelector("h4").querySelector("strong").textContent, "程序通过，面板待验");
   assert.equal(node.querySelector(".timeline-points").children.length, 2);
   assert.equal(node.querySelector(".timeline-outcome"), null);
   assert.match(node.querySelector(".timeline-points").textContent, /原助手报告 12 组通过。待验：真实面板。/);
@@ -949,7 +956,9 @@ test("新一轮显示最新要求但不替换上轮成果，结束后移除临�
   page.intervals[0]();
   page.requests[1].respond(updated);
   await settle();
-  assert.match(page.node("task-list").textContent, /最新要求：把最近动态移到研究与实践上方/);
+  assert.match(page.node("task-list").textContent, /有新要求 · 尚未交付/);
+  assert.match(page.node("task-list").querySelector(".list-request-full").textContent, /把最近动态移到研究与实践上方/);
+  assert.equal(page.node("detail").querySelector(".pending-request").querySelector("p").textContent, task.sources[0].latest_request);
   assert.match(page.node("detail").textContent, /最新要求（未交付）/);
   assert.match(page.node("detail").textContent, /上轮进度：/);
   assert.equal(page.node("detail").querySelectorAll("script").length, 0);
@@ -966,4 +975,315 @@ test("新一轮显示最新要求但不替换上轮成果，结束后移除临�
   page.requests[3].respond(updated);
   await settle();
   assert.doesNotMatch(page.node("detail").textContent, /最新要求（未交付）/);
+});
+
+test("精简模式只折叠内容，展开全部仍逐项保留所有原文与操作", async () => {
+  const page = harness();
+  const input = timelineFixture();
+  const task = input.tasks[0];
+  Object.assign(task, {
+    name: "非常长的原始任务名称用于检查信息不丢失及检索",
+    goal: "完整目标一", progress: "完整进展二", blocker: "完整限制三", next: "完整下一步四",
+    next_plan: { summary: "先验收界面", points: [{label:"验收",text:"保留全部原文"}, {label:"对照",text:"测试每个入口"}] },
+    confirmation_plan: { summary: "验收仍未完成", points: [{label:"验证",text:"不以截图代替测试"}] },
+    notes: [{id:1,text:"未处理提醒",pinned:1,done:0}, {id:2,text:"已处理提醒",pinned:0,done:1}],
+    evidence:["原证据文本"], cautions:["原风险文本"],
+    sources:[{id:"codex:source",title:"真实原聊天标题",latest_request:"完整请求",latest_response:"完整回应",link:"codex://threads/synthetic",path:"/synthetic/record"}],
+  });
+  const original = JSON.stringify(input);
+  page.requests[0].respond(input);
+  await settle();
+  assert.equal(page.node("detail").querySelector("h2").textContent, task.project);
+  assert.equal(page.node("detail").querySelector(".next-details").open, false);
+  assert.equal(page.node("detail").querySelector(".confirmation-details").open, false);
+  assert.equal(page.node("detail").querySelector(".note-compose").open, false);
+  assert.equal(page.node("detail").querySelector(".completed-notes").open, false);
+  assert.equal(page.node("detail").querySelector(".task-actions"), null);
+  assert.ok(page.node("detail").querySelector(".actions").querySelectorAll("button").some(node => node.textContent === "暂不跟进"));
+  assert.equal(page.node("detail").querySelectorAll(".timeline-node").length, 7);
+  const fullText = page.node("detail").textContent;
+  page.node("display-mode").onclick();
+  assert.ok(page.node("detail").querySelectorAll("details").every(node => node.open));
+  for (const text of [task.name,task.goal,task.progress,task.blocker,task.next,"原证据文本","原风险文本","未处理提醒","已处理提醒","完整请求","完整回应","真实原聊天标题","我确认结项","暂不跟进","追加提醒","置顶","标为已处理","恢复待处理","保存节点","依据文字","/synthetic/record"]) assert.ok(page.node("detail").textContent.includes(text), text);
+  assert.equal(page.node("detail").textContent, fullText);
+  assert.equal(JSON.stringify(input), original);
+  assert.equal(page.requests.length, 1);
+  page.node("display-mode").onclick();
+  assert.equal(page.node("detail").querySelector(".analysis-detail").open, false);
+  page.node("search").value = task.name;
+  page.node("search").oninput();
+  assert.equal(page.sidebarCount("全部项目"), 1);
+});
+
+test("展开全部不覆盖用户原本的展开偏好或正在输入的草稿", async () => {
+  const page = await ready();
+  const composer = page.node("detail").querySelector(".note-compose");
+  composer.open = true;
+  const input = composer.querySelector("textarea");
+  input.value = "仍未保存";
+  input.oninput();
+  input.focus();
+  input.setSelectionRange(1, 3);
+  page.node("display-mode").onclick();
+  assert.equal(page.node("detail").querySelector("textarea"), input);
+  const loading = page.context.load();
+  page.requests[1].respond(snapshot());
+  await loading;
+  assert.ok(page.node("detail").querySelectorAll("details").every(node => node.open));
+  page.node("display-mode").onclick();
+  assert.equal(page.node("detail").querySelector(".note-compose").open, true);
+  assert.equal(page.node("detail").querySelector(".analysis-detail").open, false);
+  assert.equal(page.node("detail").querySelector("textarea").value, "仍未保存");
+  assert.deepEqual([page.context.document.activeElement.selectionStart,page.context.document.activeElement.selectionEnd], [1,3]);
+  assert.equal(page.storage.get("manager-display-mode-v2"), "compact");
+});
+
+test("关键授权条件默认展开，条件变化不能沿用旧折叠状态", async () => {
+  const page = harness();
+  const input = snapshot();
+  input.tasks[0].confirmation_plan = {summary:"发布与资料仍需确认",points:[{label:"授权",text:"发送资料前需逐次授权"}]};
+  input.tasks[0].auto_analysis = {state:"failed",label:"自动分析失败",error:"完整失败原因",reviewed_through:"2026-01-01"};
+  page.requests[0].respond(input);
+  await settle();
+  assert.equal(page.node("detail").querySelector(".confirmation-details").open, true);
+  assert.match(page.node("detail").querySelector(".analysis-status").textContent, /完整失败原因/);
+  assert.ok(page.node("detail").querySelectorAll("button").some(node => node.textContent === "重试分析"));
+  page.node("detail").querySelector(".confirmation-details").open = false;
+  input.tasks[0].confirmation_plan.points[0].text = "新的材料外发范围需要授权";
+  const loading = page.context.load();
+  page.requests[1].respond(input);
+  await loading;
+  assert.equal(page.node("detail").querySelector(".confirmation-details").open, true);
+});
+
+test("选择任务不再切换整屏或强行滚动，列表和详情保留草稿", async () => {
+  const page = harness({narrow:true});
+  page.requests[0].respond(snapshot());
+  await settle();
+  assert.doesNotMatch(page.node("workspace").className, /show-detail/);
+  page.context.scrollY = 320;
+  page.selectPet();
+  assert.doesNotMatch(page.node("workspace").className, /show-detail/);
+  assert.equal(page.context.scrollY, 320);
+  assert.equal(page.node("detail").querySelector("h2").textContent, "pet");
+  page.node("detail").querySelector("textarea").value = "窄屏草稿";
+  page.node("detail").querySelector("textarea").oninput();
+  const loading = page.context.load();
+  page.requests[1].respond(snapshot());
+  await loading;
+  assert.equal(page.node("detail").querySelector(".back-to-list"), null);
+  assert.doesNotMatch(page.node("workspace").className, /show-detail/);
+  assert.equal(page.context.scrollY, 320);
+  page.node("task-list").children[0].querySelector(".task").onclick();
+  page.selectPet();
+  assert.equal(page.node("detail").querySelector("textarea").value, "窄屏草稿");
+});
+
+test("未知存储环境默认展开且不阻断项目与检索入口", async () => {
+  const page = harness({storageUnavailable:true});
+  page.requests[0].respond(snapshot());
+  await settle();
+  assert.ok(page.node("detail").querySelector(".analysis-detail").open);
+  assert.equal(page.node("display-mode").textContent, "精简显示");
+  page.node("inventory-button").onclick();
+  assert.equal(page.node("inventory").hidden, false);
+  page.node("projects").children[0].onclick();
+  assert.equal(page.node("workspace").hidden, false);
+  assert.ok(page.node("detail").querySelector(".analysis-detail").open);
+});
+
+test("Claude展开全部可回到原展开项，完整片段和恢复命令始终保留", async () => {
+  const page = await ready();
+  page.node("claude-button").onclick();
+  page.requests[1].respond(catalogResult());
+  await settle();
+  const resume = page.node("claude-results").querySelectorAll("details").find(node => node.dataset.key === "claude:test");
+  resume.open = true;
+  const before = page.node("claude-results").textContent;
+  page.node("display-mode").onclick();
+  assert.ok(page.node("claude-results").querySelectorAll("details").every(node=>node.open));
+  page.node("display-mode").onclick();
+  assert.equal(resume.open, true);
+  assert.equal(page.node("claude-results").querySelector(".catalog-location").open, false);
+  assert.equal(page.node("claude-results").textContent, before);
+  assert.match(before, /claude --resume test/);
+  assert.equal(page.requests.length, 2);
+});
+
+test("记住的全展开模式在新任务与新页面上仍保留全部内容", async () => {
+  const page = harness({storage:{"manager-display-mode-v2":"expanded"}});
+  page.requests[0].respond(snapshot());
+  await settle();
+  assert.equal(page.node("display-mode").textContent, "精简显示");
+  assert.ok(page.node("detail").querySelectorAll("details").every(node=>node.open));
+  page.selectPet();
+  assert.ok(page.node("detail").querySelectorAll("details").every(node=>node.open));
+});
+
+test("没有分点但有实际阻塞的总结不能隐藏，行动中的授权也默认可见", async () => {
+  const page = harness();
+  const input = snapshot();
+  input.tasks[0].confirmation_plan = {summary:"发布需要你确认",points:[]};
+  input.tasks[0].next_plan = {summary:"验证上传",points:[{label:"检查",text:"外发前必须取得授权"}]};
+  page.requests[0].respond(input);
+  await settle();
+  assert.doesNotMatch(page.node("detail").querySelector(".confirmation").className,/empty-confirmation/);
+  assert.equal(page.node("detail").querySelector(".next-details").open,true);
+  page.node("connection-details").open = true;
+  page.node("display-mode").onclick();
+  assert.equal(page.node("sort-details").open,true);
+  page.node("display-mode").onclick();
+  assert.equal(page.node("connection-details").open,true);
+  assert.equal(page.node("sort-details").open,false);
+});
+
+test("列表自动刷新保留键盘定位，项目内多任务不使用相同简称", async () => {
+  const page = harness({narrow:true});
+  const input = snapshot();
+  input.tasks[0].name = "这是原始对话里很长的一项任务名称";
+  input.tasks[1].name = "同一个项目中的另一个原始长任务名称";
+  input.tasks[1].project = input.tasks[0].project;
+  page.requests[0].respond(input);
+  await settle();
+  assert.equal(page.node("task-list").querySelectorAll("h3")[0].textContent,input.tasks[0].name);
+  page.node("task-list").children[1].querySelector(".task").focus();
+  const loading = page.context.load();
+  page.requests[1].respond(input);
+  await loading;
+  assert.equal(page.context.document.activeElement,page.node("task-list").children[1].querySelector(".task"));
+  assert.doesNotMatch(page.node("workspace").className,/show-detail/);
+});
+
+test("首次进入默认全部展开，旧版自动记录的精简偏好不再覆盖新默认", async () => {
+  for (const storage of [{}, {"manager-display-mode":"compact"}]) {
+    const page = harness({storage});
+    const input = timelineFixture();
+    input.tasks[0].needs_review = true;
+    input.tasks[0].sources = [{id:"example",latest_request:"完整的新要求",saved_turn_status:{status:"inProgress"}}];
+    page.requests[0].respond(input);
+    await settle();
+    assert.equal(page.node("display-mode").textContent, "精简显示");
+    assert.ok(page.node("detail").querySelectorAll("details").every(node=>node.open));
+    assert.equal(page.node("detail").querySelector("h2").textContent, "http400");
+    assert.match(page.node("task-list").querySelector(".list-request-full").textContent, /完整的新要求/);
+    assert.equal(page.node("detail").querySelector(".back-to-list"), null);
+    assert.equal(page.requests.length, 1);
+  }
+});
+
+test("全展开模式的新选择和自动刷新保留全部模块且不改队列", async () => {
+  const page = harness({});
+  page.requests[0].respond(snapshot());
+  await settle();
+  page.selectPet();
+  const loading = page.context.load();
+  page.requests[1].respond(snapshot());
+  await loading;
+  assert.equal(page.node("detail").querySelector("h2").textContent, "pet");
+  assert.ok(page.node("detail").querySelectorAll("details").every(node=>node.open));
+  assert.equal(page.node("task-list").querySelectorAll(".task").length, 3);
+  assert.equal(page.sidebarCount("全部项目"), 3);
+  assert.equal(page.requests.filter(request=>request.options.method==='POST').length, 0);
+});
+
+test("暂停列表可不打开详情直接恢复另一任务，按实际保存状态定位", async () => {
+  for (const queue of ["暂不跟进", "已完成"]) {
+    const page = harness({});
+    const input = snapshot(queue);
+    input.tasks[2].queue = queue;
+    const original = JSON.stringify(input);
+    page.requests[0].respond(input);
+    await settle();
+    page.queueButton(queue).onclick();
+    assert.equal(page.node("detail").querySelector("h2").textContent, "pet");
+    const target = page.node("task-list").children.find(node=>node.dataset.orderKey==='manager');
+    const quick = target.querySelector(".quick-follow");
+    assert.equal(quick.textContent, "恢复跟进");
+    assert.equal(quick["aria-label"], "恢复跟进：manager");
+    assert.equal(target.querySelector(".task").querySelectorAll("button").length, 0);
+    assert.equal(JSON.stringify(input), original);
+    const restoring = quick.onclick();
+    assert.ok(page.node("task-list").querySelectorAll(".quick-follow").every(node=>node.disabled));
+    assert.deepEqual(JSON.parse(page.requests[1].options.body), {task_id:"manager",queue:"跟进中"});
+    page.requests[1].respond({ok:true});
+    await settle();
+    const restored = snapshot(queue);
+    page.requests[2].respond(restored);
+    await restoring;
+    assert.equal(page.node("detail").querySelector("h2").textContent,"manager");
+    assert.equal(page.queueButton("跟进中").className,"selected");
+    assert.equal(page.sidebarCount("全部项目"),2);
+    assert.equal(page.node("task-list").querySelectorAll(".quick-follow").length,0);
+  }
+});
+
+test("暂停列表恢复失败不伪造跟进，刷新恢复按钮保留键盘焦点", async () => {
+  const page = harness({});
+  page.requests[0].respond(snapshot("暂不跟进"));
+  await settle();
+  page.queueButton("暂不跟进").onclick();
+  page.node("task-list").querySelector(".quick-follow").focus();
+  const loading = page.context.load();
+  page.requests[1].respond(snapshot("暂不跟进"));
+  await loading;
+  assert.equal(page.context.document.activeElement,page.node("task-list").querySelector(".quick-follow"));
+  const saving = page.node("task-list").querySelector(".quick-follow").onclick();
+  page.requests[2].respond({error:"未保存"},400);
+  await saving;
+  assert.equal(page.queueButton("暂不跟进").className,"selected");
+  assert.equal(page.sidebarCount("桌面体验"),1);
+  assert.equal(page.node("task-list").querySelector(".quick-follow").disabled,false);
+  assert.match(page.node("detail").textContent,/当前队列：暂不跟进/);
+});
+
+test("主动收起的全展开面板不会在轮询刷新或切换任务后被强行打开", async () => {
+  const page = harness({});
+  page.requests[0].respond(snapshot());
+  await settle();
+  const analysis = page.node("detail").querySelector(".analysis-detail");
+  assert.equal(analysis.open, true);
+  analysis.open = false;
+  analysis.ontoggle();
+  const loading = page.context.load();
+  page.requests[1].respond(snapshot());
+  await loading;
+  assert.equal(page.node("detail").querySelector(".analysis-detail").open, false);
+  page.selectPet();
+  assert.equal(page.node("detail").querySelector(".analysis-detail").open, true);
+  page.node("task-list").children[0].querySelector(".task").onclick();
+  assert.equal(page.node("detail").querySelector(".analysis-detail").open, false);
+  page.node("sort-details").open = false;
+  page.node("sort-details").ontoggle();
+  page.context.render();
+  assert.equal(page.node("sort-details").open, false);
+});
+
+test("异常成功响应不污染现有任务或Claude缓存，后续状态仍可刷新", async () => {
+  const page = await ready();
+  const original = page.node("detail").textContent;
+  const loading = page.context.load();
+  page.requests[1].respond({tasks:null,entries:[],errors:[]});
+  assert.equal(await loading, false);
+  assert.equal(page.node("detail").textContent, original);
+  page.node("claude-button").onclick();
+  page.requests[2].respond(catalogResult());
+  await settle();
+  const originalCatalog = page.node("claude-results").textContent;
+  const search = page.context.loadCatalog();
+  page.requests[3].respond({projects:[{name:"broken",sessions:null}],errors:[]});
+  await search;
+  assert.match(page.node("claude-summary").textContent,/检索失败/);
+  page.streams[0].emit(liveResult());
+  assert.equal(page.node("claude-results").textContent, originalCatalog);
+  assert.equal(page.streams[0].closed, false);
+});
+
+test("非法状态载荷清掉旧进行态而不是抛出异常，下一事件可以恢复", async () => {
+  const page = await ready();
+  for (const malformed of [{statuses:[]},{statuses:{bad:null}},{live_requests:{}},{live_requests:[null]}]) {
+    assert.doesNotThrow(()=>page.streams[0].emit(liveResult(malformed)));
+    assert.match(page.node("activity-sync").textContent,/同步中断/);
+    page.streams[0].emit(liveResult());
+    assert.match(page.node("activity-sync").textContent,/实时订阅/);
+  }
 });
