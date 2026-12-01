@@ -91,7 +91,8 @@ function rememberDetails() {
 function applyDetailExpansion() {
   const preferences = expandedView ? expandedDetails : detailExpansion;
   for (const node of byId("detail").querySelectorAll("details")) {
-    bindDisclosure(node, node.dataset.key, preferences, preferences.get(node.dataset.key) ?? (expandedView || node.dataset.defaultOpen === "true"));
+    const fallbackOpen = node.dataset.defaultClosed === "true" ? false : (expandedView || node.dataset.defaultOpen === "true");
+    bindDisclosure(node, node.dataset.key, preferences, preferences.get(node.dataset.key) ?? fallbackOpen);
   }
 }
 function rememberCatalog() {
@@ -628,7 +629,17 @@ function timelineNode(task, event) {
   const parsed = validTime(occurred);
   const time = element("time", event.precision === "day" ? (occurred ? `${occurred} · 日期补记` : "时间未知") : parsed ? parsed.toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }) : "时间未知");
   time.setAttribute("datetime", occurred);
+  const steps = Array.isArray(event.steps) ? event.steps.filter(step => isRecord(step) && typeof step.title === "string" && step.title.trim()) : [];
   meta.append(time, element("span", event.kind), element("span", event.focus || "未分类"));
+  if (steps.length) {
+    const doneCount = steps.filter(step => step.status === "已完成").length;
+    const extra = ["已阻塞", "进行中", "待确认"].map(status => {
+      const count = steps.filter(step => step.status === status).length;
+      return count ? `${count} ${status}` : "";
+    }).filter(Boolean).join(" · ");
+    const progressText = `进度 ${doneCount}/${steps.length}` + (extra ? ` · ${extra}` : " 已完成");
+    meta.append(element("span", progressText, "timeline-progress-badge"));
+  }
   const heading = element("h4");
   heading.append(element("strong", event.summary || event.title));
   const entry = disclosure(task.id + ":event:" + event.id, "", "timeline-entry");
@@ -645,8 +656,25 @@ function timelineNode(task, event) {
     }
     entry.append(list);
   } else entry.append(element("p", event.detail, "timeline-outcome"));
+  if (steps.length) {
+    const substeps = element("ol", undefined, "timeline-substeps");
+    for (const step of steps) {
+      const stateClass = { "已完成": "done", "进行中": "running", "待确认": "pending", "已阻塞": "blocked" }[step.status] || "neutral";
+      const item = element("li", undefined, "timeline-substep " + stateClass);
+      const header = element("div", undefined, "timeline-substep-head");
+      header.append(element("strong", step.title));
+      if (typeof step.status === "string" && step.status.trim()) {
+        header.append(element("span", step.status, "timeline-step-status " + stateClass));
+      }
+      item.append(header);
+      if (typeof step.detail === "string" && step.detail.trim()) item.append(element("p", step.detail, "timeline-substep-detail"));
+      substeps.append(item);
+    }
+    entry.append(substeps);
+  }
   const evidence = element("details", undefined, "timeline-evidence");
   evidence.dataset.key = task.id + ":milestone:" + event.id;
+  evidence.dataset.defaultClosed = "true";
   evidence.append(element("summary", { review: "原文与依据", manual: "补记原文", queue: "操作记录" }[event.origin] || "原文与依据"));
   if (points.length) evidence.append(element("p", event.detail, "timeline-original"));
   evidence.append(element("p", `${event.origin === "review" ? "节点时间取来源消息保存时间，不代表整阶段起止。回读记录：" : "写入总管："}${event.recorded_at}`, "subtle"));

@@ -488,6 +488,47 @@ class ExecutionQueueTests(unittest.TestCase):
         self.assertEqual(self.jobs()[0]["status"], "superseded")
         self.assertIsNone(self.jobs()[0]["error"])
 
+    def test_coarse_timeline_rejects_multiple_events_or_long_focus_and_merges_same_goal(self):
+        extra = copy.deepcopy(self.result)
+        extra["events"] = [copy.deepcopy(self.result["events"][0]), copy.deepcopy(self.result["events"][0]), copy.deepcopy(self.result["events"][0])]
+        with self.assertRaisesRegex(ValueError, "每轮最多记录两个"):
+            auto_review.validate_result(extra, self.source["messages"])
+        long_focus = copy.deepcopy(self.result)
+        long_focus["events"][0]["focus"] = "超过十二个字的超长流水账关注点描述"
+        with self.assertRaisesRegex(ValueError, "focus"):
+            auto_review.validate_result(long_focus, self.source["messages"])
+        bad_step = copy.deepcopy(self.result)
+        bad_step["events"][0]["steps"] = [{"title": "非法状态", "detail": "说明", "status": "已发布"}]
+        with self.assertRaisesRegex(ValueError, "子节点"):
+            auto_review.validate_result(bad_step, self.source["messages"])
+        self.result["events"][0]["steps"] = [{"title": "实现初版功能", "detail": "完成核心界面与数据结构，暂未推送。", "status": "已完成"}]
+        self.service.scan()
+        self.due()
+        self.assertTrue(self.service.process_one())
+        self.source["messages"].extend([self.message(5, "user", "授权提交并推送"), self.message(6, "assistant", "已提交推送并通过CI")])
+        self.source.update(fingerprint=fingerprint(self.source["messages"]), turn_key="turn-three")
+        self.result["events"][0].update(
+            summary="完成新增功能并提交推送",
+            focus="功能实现",
+            detail="完成功能并在授权后提交推送。",
+            points=[{"label": "目的", "text": "交付新功能并确保改动同步到远端仓库，避免本地与远端长期分叉。"}, {"label": "结果", "text": "核心代码已在授权后提交推送，CI 据报通过，待界面体验验收。"}],
+            steps=[
+                {"title": "实现初版功能", "detail": "完成核心界面与数据结构，通过本地测试。", "status": "已完成"},
+                {"title": "授权提交与远端验证", "detail": "获授权后提交推送并跑完远端 CI，仍待人工体验验收。", "status": "待确认"},
+            ],
+            evidence_ids=["message-6"],
+            merge_recent=True,
+        )
+        self.service.scan()
+        self.due()
+        self.assertTrue(self.service.process_one())
+        with self.service.connect() as connection:
+            rows = [json.loads(row[0]) for row in connection.execute("SELECT payload FROM review_events WHERE task_id='task'")]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["summary"], "完成新增功能并提交推送")
+            self.assertEqual([step["title"] for step in rows[0]["steps"]], ["实现初版功能", "授权提交与远端验证"])
+            self.assertEqual([ref["ordinal"] for ref in rows[0]["evidence"]], [4, 6])
+
     def test_bootstrap_matches_completed_prefix_baseline_without_reanalyzing_old_turn(self):
         base_messages = self.source["messages"][:2]
         completed = {**copy.deepcopy(self.source), "messages": base_messages, "fingerprint": self.initial_fingerprint, "turn_key": "turn-one", "completed": True, "status": "completed"}

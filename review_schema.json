@@ -38,15 +38,15 @@
     },
     "events": {
       "type": "array",
-      "maxItems": 3,
+      "maxItems": 2,
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["summary", "kind", "focus", "detail", "points", "evidence_ids"],
+        "required": ["summary", "kind", "focus", "detail", "points", "steps", "evidence_ids", "merge_recent"],
         "properties": {
-          "summary": {"type": "string", "minLength": 1, "maxLength": 40},
+          "summary": {"type": "string", "minLength": 1, "maxLength": 50},
           "kind": {"type": "string", "enum": ["想法", "调研", "决策", "实现", "验证", "阻塞"]},
-          "focus": {"type": "string", "minLength": 1, "maxLength": 40},
+          "focus": {"type": "string", "minLength": 1, "maxLength": 12},
           "detail": {"type": "string", "minLength": 1, "maxLength": 1200},
           "points": {
             "type": "array",
@@ -56,10 +56,26 @@
               "type": "object",
               "additionalProperties": false,
               "required": ["label", "text"],
-              "properties": {"label": {"type": "string", "minLength": 1, "maxLength": 4}, "text": {"type": "string", "minLength": 1, "maxLength": 48}}
+              "properties": {"label": {"type": "string", "minLength": 1, "maxLength": 4}, "text": {"type": "string", "minLength": 1, "maxLength": 100}}
             }
           },
-          "evidence_ids": {"type": "array", "minItems": 1, "maxItems": 6, "items": {"type": "string"}}
+          "steps": {
+            "type": "array",
+            "minItems": 0,
+            "maxItems": 6,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["title", "detail", "status"],
+              "properties": {
+                "title": {"type": "string", "minLength": 1, "maxLength": 36},
+                "detail": {"type": "string", "minLength": 1, "maxLength": 140},
+                "status": {"type": "string", "enum": ["已完成", "进行中", "待确认", "已阻塞"]}
+              }
+            }
+          },
+          "evidence_ids": {"type": "array", "minItems": 1, "maxItems": 6, "items": {"type": "string"}},
+          "merge_recent": {"type": "boolean"}
         }
       }
     }

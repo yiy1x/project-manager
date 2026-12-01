@@ -141,6 +141,22 @@ details[open] > summary { margin-bottom: 12px; }
 .timeline-points { list-style: none; margin: 8px 0 0; padding: 0; font-size: 12px; }
 .timeline-points li { margin: 3px 0; overflow-wrap: anywhere; color: var(--muted); }
 .timeline-points strong { color: var(--ink); font-weight: 600; }
+.timeline-progress-badge { color: var(--accent); font-weight: 600; }
+.timeline-substeps { list-style: none; margin: 10px 0 4px 4px; padding: 2px 0 2px 14px; border-left: 1px dashed var(--line); display: grid; gap: 8px; }
+.timeline-substep { position: relative; font-size: 12px; }
+.timeline-substep::before { content: ""; position: absolute; left: -18px; top: 6px; width: 6px; height: 6px; border-radius: 50%; background: var(--paper); border: 1.5px solid var(--accent); }
+.timeline-substep.done::before { background: var(--accent); border-color: var(--accent); }
+.timeline-substep.running::before { background: var(--running); border-color: var(--running); box-shadow: 0 0 0 3px var(--selected); }
+.timeline-substep.pending::before { background: var(--paper); border-color: var(--warning); }
+.timeline-substep.blocked::before { background: #a4443e; border-color: #a4443e; }
+.timeline-substep-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
+.timeline-substep-head strong { color: var(--ink); font-weight: 600; }
+.timeline-step-status { font-size: 10px; padding: 1px 6px; border-radius: 999px; background: var(--surface); border: 1px solid var(--line); color: var(--muted); }
+.timeline-step-status.done { color: var(--accent); border-color: var(--line); }
+.timeline-step-status.running { color: var(--running); border-color: var(--running); }
+.timeline-step-status.pending { color: var(--warning); border-color: var(--warning); }
+.timeline-step-status.blocked { color: #a4443e; border-color: #a4443e; }
+.timeline-substep-detail { margin: 2px 0 0!important; font-size: 12px; line-height: 1.6; color: var(--muted); overflow-wrap: anywhere; }
 .timeline-original { font-size: 12px; white-space: pre-wrap; color: var(--muted); }
 .timeline-outcome { font-size: 12px; color: var(--muted); white-space: pre-wrap; }
 .timeline-evidence { margin-top: 7px; }

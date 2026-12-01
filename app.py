@@ -204,6 +204,7 @@ def export_report(data):
             origin = {"review": "对话回读", "auto": "自动回读", "manual": "手动补记", "queue": "管理操作"}[event["origin"]]
             lines.append(f"- **{event.get('summary') or event['title']}** · {event['occurred_at']} · {event['kind']} · {event.get('focus') or '未分类'}（{origin}）")
             lines.extend(f"  - **{point['label']}：**{point['text']}" for point in event.get("points", []))
+            lines.extend(f"  - [{step.get('status', '已完成')}] **{step['title']}**：{step['detail']}" for step in event.get("steps", []) if isinstance(step, dict) and step.get("title"))
             lines.append(f"  - 原文：{event['detail']}")
             lines.extend(f"  - 依据：`{reference['source_id']}` / 消息序号 {reference['ordinal']}：{reference['text']}" for reference in event["evidence"])
         lines.append("")

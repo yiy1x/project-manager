@@ -1003,7 +1003,9 @@ test("精简模式只折叠内容，展开全部仍逐项保留所有原文与�
   assert.equal(page.node("detail").querySelectorAll(".timeline-node").length, 7);
   const fullText = page.node("detail").textContent;
   page.node("display-mode").onclick();
-  assert.ok(page.node("detail").querySelectorAll("details").every(node => node.open));
+  const detailPanels = page.node("detail").querySelectorAll("details");
+  assert.ok(detailPanels.filter(node => !node.className.includes("timeline-evidence")).every(node => node.open));
+  assert.ok(detailPanels.filter(node => node.className.includes("timeline-evidence")).every(node => !node.open));
   for (const text of [task.name,task.goal,task.progress,task.blocker,task.next,"原证据文本","原风险文本","未处理提醒","已处理提醒","完整请求","完整回应","真实原聊天标题","我确认结项","暂不跟进","追加提醒","置顶","标为已处理","恢复待处理","保存节点","依据文字","/synthetic/record"]) assert.ok(page.node("detail").textContent.includes(text), text);
   assert.equal(page.node("detail").textContent, fullText);
   assert.equal(JSON.stringify(input), original);
@@ -1163,7 +1165,9 @@ test("首次进入默认全部展开，旧版自动记录的精简偏好不再�
     page.requests[0].respond(input);
     await settle();
     assert.equal(page.node("display-mode").textContent, "精简显示");
-    assert.ok(page.node("detail").querySelectorAll("details").every(node=>node.open));
+    const panels = page.node("detail").querySelectorAll("details");
+    assert.ok(panels.filter(node => !node.className.includes("timeline-evidence")).every(node => node.open));
+    assert.ok(panels.filter(node => node.className.includes("timeline-evidence")).every(node => !node.open));
     assert.equal(page.node("detail").querySelector("h2").textContent, "http400");
     assert.match(page.node("task-list").querySelector(".list-request-full").textContent, /完整的新要求/);
     assert.equal(page.node("detail").querySelector(".back-to-list"), null);
@@ -1377,4 +1381,49 @@ test("缺少crypto.randomUUID时时间线表单仍可正常渲染并生成合法
   const submitted = JSON.parse(page.requests[1].options.body);
   assert.equal(submitted.kind, "验证");
   assert.match(submitted.id, /^[a-zA-Z0-9_-]{16,80}$/);
+});
+
+test("时间线主节点内渲染阶段子节点与状态标签，纯文本且忽略畸形项", async () => {
+  const page = harness({});
+  const input = snapshot();
+  input.tasks[0].timeline = [{
+    id: "e-sub",
+    task_id: "manager",
+    occurred_at: "2026-12-01T16:00:00+08:00",
+    recorded_at: "2026-12-01T16:01:00+08:00",
+    precision: "second",
+    kind: "实现",
+    focus: "稳定性修复",
+    summary: "全量排查并修完本批前后端 Bug",
+    detail: "完整说明",
+    points: [{ label: "目的", text: "系统性清理残留边界漏洞并同步到远端仓库。" }],
+    steps: [
+      { title: "换模型复查定位问题", detail: "排查前后端与手机端边界缺陷，纠正早期表述偏差。", status: "已完成" },
+      { title: "<script>提交并等待核验</script>", detail: "已获授权推送并跑完远端 CI，仍待独立实测。", status: "待确认" },
+      null,
+      { detail: "缺少标题应忽略" },
+    ],
+    origin: "auto",
+    evidence: [],
+  }];
+  page.requests[0].respond(input);
+  await settle();
+  const items = page.node("detail").querySelectorAll(".timeline-substep");
+  assert.equal(items.length, 2);
+  assert.match(page.node("detail").querySelector(".timeline-progress-badge").textContent, /进度 1\/2 · 1 待确认/);
+  assert.match(items[0].className, /done/);
+  assert.match(items[1].className, /pending/);
+  assert.match(items[0].textContent, /换模型复查定位问题/);
+  assert.match(items[0].textContent, /已完成/);
+  assert.match(items[1].textContent, /<script>提交并等待核验<\/script>/);
+  assert.match(items[1].textContent, /待确认/);
+  assert.equal(page.node("detail").querySelectorAll("script").length, 0);
+  const evidence = page.node("detail").querySelector(".timeline-evidence");
+  assert.equal(evidence.open, false);
+  evidence.open = true;
+  evidence.ontoggle();
+  const reload = page.context.load();
+  page.requests[1].respond(input);
+  await reload;
+  assert.equal(page.node("detail").querySelector(".timeline-evidence").open, true);
 });
