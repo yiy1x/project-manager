@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 from contextlib import closing
 from datetime import datetime
 from functools import lru_cache
@@ -19,11 +20,16 @@ def date_text(value):
     if isinstance(value, bool):
         return ""
     if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(value / 1000 if value > 100000000000 else value, TIMEZONE).isoformat(timespec="seconds")
+        if not math.isfinite(value):
+            return ""
+        try:
+            return datetime.fromtimestamp(value / 1000 if value > 100000000000 else value, TIMEZONE).isoformat(timespec="seconds")
+        except (ValueError, OverflowError, OSError):
+            return ""
     if isinstance(value, str) and value.strip():
         try:
             return datetime.fromisoformat(value.strip().replace("Z", "+00:00")).astimezone(TIMEZONE).isoformat(timespec="seconds")
-        except ValueError:
+        except (ValueError, OverflowError, OSError):
             return ""
     return ""
 
@@ -50,7 +56,7 @@ def read_tail(path, offset, signature):
                 turn = {"turn_id": payload.get("turn_id"), "status": "inProgress", "started_at": payload.get("started_at"), "completed_at": None}
             elif kind == "task_complete" and turn.get("turn_id") and payload.get("turn_id") == turn["turn_id"]:
                 turn.update(status="completed", completed_at=payload.get("completed_at"))
-                if turn["completed_at"] and any(message["turn_id"] == turn["turn_id"] and message["phase"] == "final_answer" for message in messages):
+                if turn["completed_at"] and any(message["role"] == "assistant" and message["turn_id"] == turn["turn_id"] and message["phase"] == "final_answer" for message in messages):
                     last_completed = {"turn_key": turn["turn_id"], "count": len(messages), "completed_at": turn["completed_at"]}
             elif kind == "turn_aborted" and turn.get("turn_id") and payload.get("turn_id") == turn["turn_id"]:
                 turn["status"] = "interrupted"
@@ -104,15 +110,23 @@ def read_source(identity, home=None):
         metadata = header.get("payload", {}) if isinstance(header, dict) else None
         if not isinstance(metadata, dict) or header.get("type") != "session_meta" or metadata.get("id", metadata.get("session_id")) != native_id:
             raise ValueError("聊天文件身份不匹配")
-        created = datetime.fromisoformat(str(metadata.get("timestamp", header.get("timestamp"))).replace("Z", "+00:00")).timestamp()
+        raw_created = metadata.get("timestamp") or header.get("timestamp")
+        created = datetime.fromisoformat(str(raw_created).replace("Z", "+00:00")).timestamp()
         header_ordinal = header.get("ordinal")
         if type(header_ordinal) is not int or header_ordinal < 0:
             raise ValueError("聊天轮次位置不合法")
         indexed_ordinal = indexed.get("rollout_ordinal")
-        replacement = created > (indexed.get("started_at") or 0) or (type(indexed_ordinal) is int and indexed_ordinal < header_ordinal)
+        indexed_started = indexed.get("started_at") or 0
+        if isinstance(indexed_started, (int, float)) and not isinstance(indexed_started, bool) and indexed_started > 100000000000:
+            indexed_started /= 1000
+        replacement = (isinstance(indexed_started, (int, float)) and not isinstance(indexed_started, bool) and created > indexed_started) or (type(indexed_ordinal) is int and indexed_ordinal < header_ordinal)
         completed_index = history.execute("SELECT * FROM thread_turns WHERE thread_id=? AND status='completed' AND rollout_ordinal>=? ORDER BY rollout_ordinal DESC LIMIT 1", (native_id, header_ordinal)).fetchone()
-        if completed_index and (completed_index["started_at"] or 0) < created:
-            completed_index = None
+        if completed_index:
+            completed_started = completed_index["started_at"] or 0
+            if isinstance(completed_started, (int, float)) and not isinstance(completed_started, bool) and completed_started > 100000000000:
+                completed_started /= 1000
+            if not isinstance(completed_started, (int, float)) or isinstance(completed_started, bool) or completed_started < created:
+                completed_index = None
         tail_start = dict(completed_index) if completed_index and not replacement else indexed
         boundary = header_ordinal if replacement else tail_start["rollout_ordinal"]
         offset = 0 if replacement else tail_start.get("rollout_byte_offset", 0)

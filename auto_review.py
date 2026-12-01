@@ -242,6 +242,15 @@ class ReviewService:
     def bootstrap(self, connection, task, source):
         baseline = connection.execute("SELECT fingerprint FROM baselines WHERE id=?", (source["source_id"],)).fetchone()
         count = len(source["messages"]) if baseline and baseline[0] == source["fingerprint"] else 0
+        if not count and baseline and baseline[0]:
+            prefix = source.get("completed_prefix")
+            if prefix and baseline[0] == prefix.get("fingerprint"):
+                count = len(prefix["messages"])
+            else:
+                for position in range(len(source["messages"]) - 1, 0, -1):
+                    if fingerprint(source["messages"][:position]) == baseline[0]:
+                        count = position
+                        break
         if not count:
             timeline = self.root / "timeline.json"
             events = json.loads(timeline.read_text(encoding="utf-8"))["events"] if timeline.exists() else []
@@ -302,7 +311,7 @@ class ReviewService:
                             continue
                         connection.execute("UPDATE review_meta SET value=value+1 WHERE id='revision'")
                         self.notify()
-                except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
+                except (OSError, ValueError, TypeError, KeyError, OverflowError, sqlite3.Error) as error:
                     errors.append(task["name"] + "：" + safe_text(error))
         self.scan_error = "；".join(errors)
         self.last_checked_at = now()
@@ -357,7 +366,7 @@ class ReviewService:
                 connection.execute("UPDATE review_meta SET value=value+1 WHERE id='revision'")
             self.notify()
             return True
-        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, sqlite3.Error) as error:
             attempts = job["attempts"] + 1
             with self.lock, self.connect() as connection:
                 still_valid = False
@@ -366,7 +375,7 @@ class ReviewService:
                         active_tasks, active_allowed = self.tasks(connection)
                         active_task = next((item for item in active_tasks if item["id"] == job["task_id"]), None)
                         still_valid = bool(active_task and job["source_id"] in active_allowed and job["source_id"] in active_task["source_ids"] and digest(active_task) == payload["manual_fingerprint"])
-                except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+                except (OSError, ValueError, TypeError, KeyError, OverflowError, sqlite3.Error):
                     still_valid = True
                 if not still_valid:
                     connection.execute("UPDATE review_jobs SET status='superseded',error=NULL WHERE id=? AND status<>'completed'", (job["id"],))
@@ -380,7 +389,7 @@ class ReviewService:
             try:
                 self.on_update()
                 self.export_error = ""
-            except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
+            except (OSError, ValueError, TypeError, KeyError, OverflowError, sqlite3.Error) as error:
                 self.export_error = "分析已保存，导出更新失败：" + safe_text(error)
         return True
 
@@ -440,10 +449,12 @@ class ReviewService:
                 try:
                     options = settings(self.root)
                     if not options["enabled"]:
+                        self.scan_error = ""
                         if channel:
                             self.feed.unsubscribe(channel)
                             channel = None
-                        self.stop.wait(options["poll_seconds"])
+                        if self.wake.wait(options["poll_seconds"]) and not self.stop.is_set():
+                            self.wake.clear()
                         continue
                     if channel is None:
                         channel = self.feed.subscribe()
@@ -454,7 +465,7 @@ class ReviewService:
                         pass
                     while not channel.empty():
                         channel.get_nowait()
-                except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
+                except (OSError, ValueError, TypeError, KeyError, OverflowError, sqlite3.Error) as error:
                     self.scan_error = safe_text(error)
                     self.stop.wait(2)
         finally:
@@ -468,18 +479,21 @@ class ReviewService:
                 self.execution_error = ""
                 if processed:
                     continue
-            except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
+            except (OSError, ValueError, TypeError, KeyError, OverflowError, sqlite3.Error) as error:
                 self.execution_error = safe_text(error)
             self.wake.wait(2)
-            self.wake.clear()
+            if not self.stop.is_set():
+                self.wake.clear()
 
     def close(self):
         self.stop.set()
         self.wake.set()
+        if self.feed:
+            self.feed.notify()
         if hasattr(self.runner, "cancel"):
             self.runner.cancel()
         for thread in self.threads:
             thread.join(timeout=3)
-        if self.lease:
+        if self.lease and all(not thread.is_alive() for thread in self.threads):
             self.lease.close()
             self.lease = None

@@ -1,4 +1,5 @@
 import json
+import math
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -47,6 +48,21 @@ def read_segment(path, signature):
     return messages, {key: value for key, value in turn.items() if key != "turn_id"}
 
 
+def _seconds(value):
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            return 0
+        return value / 1000 if value > 100000000000 else value
+    if isinstance(value, str) and value.strip():
+        try:
+            return datetime.fromisoformat(value.strip().replace("Z", "+00:00")).timestamp()
+        except (ValueError, OverflowError, OSError):
+            return 0
+    return 0
+
+
 def replacement_segment(path, identity, indexed_turn):
     if not path:
         return None
@@ -57,14 +73,15 @@ def replacement_segment(path, identity, indexed_turn):
     metadata = header.get("payload", {}) if isinstance(header, dict) else {}
     if not isinstance(metadata, dict) or header.get("type") != "session_meta" or metadata.get("id", metadata.get("session_id")) != identity:
         raise ValueError("当前聊天记录身份不匹配")
-    created = datetime.fromisoformat(str(metadata.get("timestamp", header.get("timestamp"))).replace("Z", "+00:00")).timestamp()
+    raw_created = metadata.get("timestamp") or header.get("timestamp")
+    created = datetime.fromisoformat(str(raw_created).replace("Z", "+00:00")).timestamp()
     boundary = header.get("ordinal")
-    if not isinstance(boundary, int) or boundary < 0:
+    if type(boundary) is not int or boundary < 0:
         raise ValueError("当前聊天记录缺少有效序号")
     messages, turn = read_segment(path, (stat.st_ino, stat.st_mtime_ns, stat.st_size))
-    if indexed_turn and created <= (indexed_turn["started_at"] or 0):
-        indexed_start = indexed_turn["started_at"] or 0
-        tail_start = turn.get("started_at") or 0
+    indexed_start = _seconds(indexed_turn["started_at"]) if indexed_turn else 0
+    if indexed_turn and created <= indexed_start:
+        tail_start = _seconds(turn.get("started_at"))
         later_turn = tail_start > indexed_start
         finished_turn = tail_start == indexed_start and dict(indexed_turn).get("status") in ("inProgress", "working") and turn.get("status") in ("completed", "interrupted")
         if not later_turn and not finished_turn:

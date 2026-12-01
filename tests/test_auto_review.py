@@ -181,6 +181,16 @@ class CompletionReaderTests(unittest.TestCase):
         self.assertEqual(source["messages"][0]["occurred_at"], "")
         self.assertEqual(source["messages"][1]["occurred_at"], "")
 
+    def test_overflow_and_nan_timestamps_and_null_meta_timestamp_do_not_crash(self):
+        self.records[0]["payload"]["timestamp"] = None
+        self.records[2]["timestamp"] = 1e20
+        self.records[3]["timestamp"] = float("nan")
+        self.write()
+        source = read_source("codex:tracked", self.home)
+        self.assertTrue(source["completed"])
+        self.assertEqual(source["messages"][0]["occurred_at"], "")
+        self.assertEqual(source["messages"][1]["occurred_at"], "")
+
 
 class ExecutionQueueTests(unittest.TestCase):
     def setUp(self):
@@ -477,6 +487,33 @@ class ExecutionQueueTests(unittest.TestCase):
         self.service.process_one()
         self.assertEqual(self.jobs()[0]["status"], "superseded")
         self.assertIsNone(self.jobs()[0]["error"])
+
+    def test_bootstrap_matches_completed_prefix_baseline_without_reanalyzing_old_turn(self):
+        base_messages = self.source["messages"][:2]
+        completed = {**copy.deepcopy(self.source), "messages": base_messages, "fingerprint": self.initial_fingerprint, "turn_key": "turn-one", "completed": True, "status": "completed"}
+        in_progress = {**copy.deepcopy(self.source), "messages": base_messages + [self.message(3, "user", "新一轮进行中")], "turn_key": "turn-two", "completed": False, "status": "inProgress", "completed_prefix": completed}
+        in_progress["fingerprint"] = fingerprint(in_progress["messages"])
+        self.reader.side_effect = lambda identity: copy.deepcopy(in_progress)
+        self.service.scan()
+        self.assertEqual(self.jobs(), [])
+        self.runner.assert_not_called()
+
+    def test_disabling_auto_review_clears_stale_scan_error_in_monitor(self):
+        self.service.scan_error = "历史扫描错误"
+        self.write("analysis_settings.json", {**auto_review.DEFAULTS, "enabled": False, "poll_seconds": 30})
+        worker = threading.Thread(target=self.service.monitor, daemon=True)
+        worker.start()
+        try:
+            for _ in range(40):
+                if self.service.scan_error == "":
+                    break
+                threading.Event().wait(0.05)
+            self.assertEqual(self.service.scan_error, "")
+        finally:
+            self.service.stop.set()
+            self.service.wake.set()
+            worker.join(timeout=2)
+        self.assertFalse(worker.is_alive())
 
     def test_result_timeline_cursor_and_job_roll_back_together(self):
         self.service.scan()

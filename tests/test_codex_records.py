@@ -173,6 +173,18 @@ class CurrentRolloutTests(unittest.TestCase):
             self.assertEqual(activity["statuses"]["codex:industry"]["kind"], "unknown")
             self.assertTrue(activity["errors"])
 
+    def test_null_payload_timestamp_falls_back_to_header_and_rejects_bool_ordinal(self):
+        self.records[0]["payload"]["timestamp"] = None
+        self.records[0]["timestamp"] = "2026-11-29T10:00:00+08:00"
+        self.write()
+        result = collect(home=self.home, allowed_ids={"codex:industry"})
+        self.assertEqual(result["errors"], [])
+        self.records[0]["ordinal"] = True
+        self.write()
+        rejected = collect(home=self.home, allowed_ids={"codex:industry"})
+        self.assertTrue(rejected["errors"])
+        self.assertTrue(rejected["entries"][0].get("source_stale"))
+
 
 if __name__ == "__main__":
     unittest.main()

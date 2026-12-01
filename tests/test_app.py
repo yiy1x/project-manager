@@ -442,6 +442,17 @@ class ManagerTests(unittest.TestCase):
         report = (self.root / "盘点报告.md").read_text(encoding="utf-8")
         self.assertIn("| 任务A / B 第二行 |", report)
 
+    def test_post_rejects_cross_site_and_retry_rejects_claude_only_task_and_timeline_missing_dates_do_not_crash(self):
+        self.assertEqual(self.request("/api/refresh", {}, headers={"Sec-Fetch-Site": "cross-site"})[0], 403)
+        (self.root / "timeline.json").write_text(json.dumps({"events": [{"id": "legacy", "task_id": "environment", "kind": "决策", "title": "旧节点", "detail": "详情"}]}), encoding="utf-8")
+        status, payload, _ = self.request("/api/state")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["tasks"][0]["timeline"][0]["id"], "legacy")
+        (self.root / "tracking.json").write_text(json.dumps({"mode": "allowlist", "source_ids": ["claude:only"]}), encoding="utf-8")
+        (self.root / "analysis.json").write_text(json.dumps({"analysis_date": "测试", "analysis_method": "测试", "highlights": [], "tasks": [{"id": "claude-task", "project": "测试", "name": "Claude", "priority": "P2", "stage": "阶段", "confidence": "高", "source_ids": ["claude:only"], "goal": "目标", "progress": "进展", "blocker": "无", "next": "下一步", "evidence": [], "cautions": []}]}), encoding="utf-8")
+        (self.root / "analysis_settings.json").write_text(json.dumps({"enabled": True}), encoding="utf-8")
+        self.assertEqual(self.request("/api/review-retry", {"task_id": "claude-task"})[0], 400)
+
 
 class SourceTests(unittest.TestCase):
     def test_unavailable_sources_have_complete_statistics(self):
@@ -531,6 +542,31 @@ class SourceTests(unittest.TestCase):
             self.assertTrue(any("路由记录读取失败" in err for err in snapshot["errors"]))
             self.assertTrue(any("codex:bad" in err for err in snapshot["errors"]))
             self.assertTrue(any("codex:overflow" in err for err in snapshot["errors"]))
+
+    def test_allowlist_retains_imported_claude_routes_and_handles_null_turn_status_without_clobbering_missing_codex(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            (home / ".codex").mkdir()
+            (home / ".codex/external_agent_session_imports.json").write_text(json.dumps({"records": [{"source_path": "/old/cl-1.jsonl", "imported_thread_id": "cx-1"}, {"source_path": "/old/cl-missing.jsonl", "imported_thread_id": "cx-missing"}]}), encoding="utf-8")
+            routing = home / ".config/catboss/routing"
+            routing.mkdir(parents=True)
+            (routing / "routes.jsonl").write_text(json.dumps({"agent": "claude", "session": "cl-1", "time": "2026-11-30T10:00:00+08:00", "status": 200}) + "\n", encoding="utf-8")
+            with sqlite3.connect(home / ".codex/state_5.sqlite") as connection:
+                connection.execute("CREATE TABLE threads(id TEXT,name TEXT,title TEXT,cwd TEXT,source TEXT,model_provider TEXT,updated_at INTEGER,archived INTEGER,rollout_path TEXT)")
+                connection.execute("INSERT INTO threads VALUES ('cx-1','导入任务','','','cli','catboss',1794535800,0,'')")
+            with sqlite3.connect(home / ".codex/thread_history_1.sqlite") as connection:
+                connection.execute("CREATE TABLE thread_turns(thread_id TEXT,status TEXT,started_at INTEGER,completed_at INTEGER,rollout_ordinal INTEGER)")
+                connection.execute("CREATE TABLE thread_items(thread_id TEXT,item_type TEXT,item_json TEXT,rollout_ordinal INTEGER)")
+                connection.execute("INSERT INTO thread_turns VALUES ('cx-1',NULL,NULL,NULL,1)")
+            claude_dir = home / ".claude/projects/example"
+            claude_dir.mkdir(parents=True)
+            (claude_dir / "cl-1.jsonl").write_text(json.dumps({"type": "user", "message": {"content": "旧文本"}}) + "\n", encoding="utf-8")
+            (claude_dir / "cl-missing.jsonl").write_text(json.dumps({"type": "user", "message": {"content": "不可冒充缺失Codex"}}) + "\n", encoding="utf-8")
+            snapshot = sources.collect(home=home, allowed_ids={"codex:cx-1", "codex:cx-missing"})
+            by_id = {item["id"]: item for item in snapshot["entries"]}
+            self.assertEqual(by_id["codex:cx-1"]["route"]["requests"], 1)
+            self.assertEqual(by_id["codex:cx-1"]["runtime"], "未核验即时状态；保存轮次：未知")
+            self.assertNotIn("codex:cx-missing", by_id)
 
 
 if __name__ == "__main__":

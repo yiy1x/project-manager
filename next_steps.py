@@ -30,10 +30,11 @@ def validate_plan(plan, label="下一步", minimum_points=1):
 def add_plans(root, tasks):
     for filename, field, output, label, minimum in (("next_steps.json", "next", "next_plan", "下一步", 1), ("confirmations.json", "blocker", "confirmation_plan", "待确认", 0)):
         path = root / filename
-        presets = json.loads(path.read_text(encoding="utf-8")).get("tasks", {}) if path.exists() else {}
+        raw = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        presets = raw.get("tasks", {}) if isinstance(raw, dict) and isinstance(raw.get("tasks"), dict) else {}
         for task in tasks:
             plan = task.pop(output, None)
-            preset = presets.get(task["id"], {})
+            preset = presets.get(task["id"], {}) if isinstance(presets.get(task["id"]), dict) else {}
             if plan is None and preset.get(field + "_hash") == text_hash(task.get(field, "")):
                 plan = preset.get("plan")
             if plan is not None:

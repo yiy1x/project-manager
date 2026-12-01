@@ -20,12 +20,14 @@ def route_snapshot(payload, clock=None):
         raise ValueError("猫老大状态快照已过期")
     routes = []
     kept = payload.get("ids")
+    kept_ids = {str(identity) for identity in kept if isinstance(identity, (int, str)) and not isinstance(identity, bool)} if isinstance(kept, list) else None
     for route in payload["routes"]:
         if not isinstance(route, dict) or route.get("agent") not in ("claude", "codex") or route.get("kind"):
             continue
-        if type(route.get("done")) is not bool or not isinstance(route.get("id"), (int, str)):
+        route_id = route.get("id")
+        if type(route.get("done")) is not bool or not isinstance(route_id, (int, str)) or isinstance(route_id, bool):
             continue
-        if isinstance(kept, list) and route["id"] not in kept:
+        if kept_ids is not None and str(route_id) not in kept_ids:
             continue
         session = route.get("session")
         if session is not None and not isinstance(session, str):
@@ -47,8 +49,8 @@ def route_snapshot(payload, clock=None):
             "time": route.get("time") if isinstance(route.get("time"), str) else "",
             "model": safe_text(route.get("model"))[:100], "folder": safe_text(route.get("folder"))[:200],
         })
-    changed = [str(route["id"]) for route in payload["routes"] if isinstance(route, dict) and isinstance(route.get("id"), (int, str))]
-    return {"connected": True, "observed_at": payload["now"], "checked_at": now(), "routes": routes, "error": None, "seq": payload.get("seq"), "pid": payload.get("pid"), "ids": [str(identity) for identity in kept] if isinstance(kept, list) else None, "changed_ids": changed}
+    changed = [str(route["id"]) for route in payload["routes"] if isinstance(route, dict) and isinstance(route.get("id"), (int, str)) and not isinstance(route.get("id"), bool)]
+    return {"connected": True, "observed_at": payload["now"], "checked_at": now(), "routes": routes, "error": None, "seq": payload.get("seq"), "pid": payload.get("pid"), "ids": [str(identity) for identity in kept if isinstance(identity, (int, str)) and not isinstance(identity, bool)] if isinstance(kept, list) else None, "changed_ids": changed}
 
 
 def read_gateway(after=None):

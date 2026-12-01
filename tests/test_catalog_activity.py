@@ -132,7 +132,7 @@ class ActivityTests(unittest.TestCase):
         instant = datetime(2026, 1, 1, tzinfo=timezone.utc).timestamp()
         self.assertEqual(event_time(instant), event_time(instant * 1000))
         self.assertEqual(event_time(instant), event_time("2026-01-01T00:00:00Z"))
-        for value in (None, "invalid", 0, float("nan"), datetime.now().timestamp() + 60):
+        for value in (None, True, False, "invalid", 0, float("nan"), float("inf"), datetime.now().timestamp() + 60):
             self.assertIsNone(event_time(value))
 
     def test_completion_time_is_not_replaced_with_gateway_heartbeat_or_http_finish(self):
@@ -192,6 +192,18 @@ class ActivityTests(unittest.TestCase):
             self.assertEqual(result["statuses"]["codex:healthy"]["kind"], "idle")
             self.assertTrue(any("codex:overflow" in error for error in result["errors"]))
             self.assertTrue(any("codex:millis" in error for error in result["errors"]))
+
+    def test_catalog_ignores_non_string_custom_titles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            file = home / ".claude/projects/p/a.jsonl"
+            file.parent.mkdir(parents=True)
+            file.write_text("\n".join([
+                json.dumps({"type": "custom-title", "customTitle": ["not-a-string"]}),
+                json.dumps({"type": "user", "cwd": "/work/a", "message": {"content": "真正首句标题"}}),
+            ]) + "\n", encoding="utf-8")
+            result = search_projects("", home)
+            self.assertEqual(result["projects"][0]["sessions"][0]["title"], "真正首句标题")
 
 
 if __name__ == "__main__":

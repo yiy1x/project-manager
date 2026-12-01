@@ -304,7 +304,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         origin = self.headers.get("Origin")
-        if not self.valid_host() or self.headers.get("X-Manager-Token") != TOKEN or (origin and origin not in {f"http://127.0.0.1:{self.server.server_port}", f"http://localhost:{self.server.server_port}"}):
+        supplied_token = self.headers.get("X-Manager-Token") or ""
+        if not self.valid_host() or self.headers.get("Sec-Fetch-Site") == "cross-site" or not secrets.compare_digest(supplied_token, TOKEN) or (origin and origin not in {f"http://127.0.0.1:{self.server.server_port}", f"http://localhost:{self.server.server_port}"}):
             self.send({"error": "请求来源校验失败"}, 403)
             return
         try:
@@ -345,7 +346,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("未知任务")
                 with database() as connection:
                     if self.path == "/api/review-retry":
-                        if not current["auto_review"]["enabled"] or task["queue"] != "跟进中" or identity == "manager":
+                        if not current["auto_review"]["enabled"] or task["queue"] != "跟进中" or identity == "manager" or not any(source_id.startswith("codex:") for source_id in task["source_ids"]):
                             raise ValueError("仅自动分析已开启的跟进任务可以重试")
                         connection.execute("UPDATE review_jobs SET status='queued',attempts=0,error=NULL,available_at=? WHERE task_id=? AND status IN ('retry','failed')", (time.time(), identity))
                         connection.execute("UPDATE review_meta SET value=value+1 WHERE id='revision'")
@@ -434,9 +435,9 @@ def main():
         except KeyboardInterrupt:
             pass
         finally:
+            FEED.close()
             if REVIEWER:
                 REVIEWER.close()
-            FEED.close()
             server.server_close()
 
 
@@ -463,7 +464,7 @@ def track_sources(identities):
                 continue
             entry = entries[identity]
             task = {"id": "manual:" + identity, "name": entry["title"], "project": "待分析", "source_ids": [identity], "priority": "P2", "stage": "已加入，等待分析", "confidence": "仅登记，尚未语义分析", "goal": "待回读确认目标", "progress": "已登记本机聊天，不代表完成分析。", "blocker": "尚未回读对话", "next": "手动回读，或在看板主动启用自动分析以跟进后续完成的轮次。", "evidence": ["按稳定来源 ID 登记"], "cautions": ["自动分析会把聊天文字发给现有 Codex 配置的模型服务。"]}
-            connection.execute("INSERT INTO custom_tasks VALUES (?,?)", (task["id"], json.dumps(task, ensure_ascii=False)))
+            connection.execute("INSERT OR IGNORE INTO custom_tasks VALUES (?,?)", (task["id"], json.dumps(task, ensure_ascii=False)))
     configuration = {"mode": "allowlist", "source_ids": sorted(allowed_sources() | set(identities))}
     temporary = None
     try:

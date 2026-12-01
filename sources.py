@@ -93,21 +93,6 @@ def collect(home=None, allowed_ids=None):
     if allowed_ids is not None and not allowed_ids:
         return {"scanned_at": now(), "entries": [], "statistics": {**statistics, "route_requests": 0, "route_dates": [], "inventory_entries": 0, "chat_entries": 0}, "errors": [], "scope": "尚未添加聊天。先运行 python3 app.py discover，再用 track 加入指定来源；不会自动导入全部聊天。"}
     home = source_home(home)
-    route_groups = {}
-    routes = []
-    for path in sorted((home / ".config/catboss/routing").glob("*.jsonl*")):
-        try:
-            routes.extend(route for route in json_lines(path) if allowed_ids is None or f"{route.get('agent')}:{route.get('session')}" in allowed_ids)
-        except (OSError, EOFError, zlib.error, UnicodeDecodeError) as error:
-            errors.append(f"路由记录读取失败：{path.name}：{error}")
-    for route in routes:
-        if not isinstance(route.get("agent", "unknown"), str) or route.get("session") is not None and not isinstance(route.get("session"), str):
-            errors.append("路由记录中的来源或会话ID格式不合法")
-            continue
-        identity = (route.get("agent", "unknown"), route.get("session"))
-        route_groups.setdefault(identity, []).append(route)
-    statistics["route_requests"] = len(routes)
-    statistics["route_dates"] = sorted({str(route.get("time", ""))[:10] for route in routes})
     import_path = home / ".codex/external_agent_session_imports.json"
     imported = {}
     try:
@@ -123,6 +108,26 @@ def collect(home=None, allowed_ids=None):
     if allowed_ids is not None:
         imported = {key: value for key, value in imported.items() if "codex:" + value in allowed_ids}
     imported_reverse = {value: key for key, value in imported.items()}
+    route_groups = {}
+    routes = []
+    for path in sorted((home / ".config/catboss/routing").glob("*.jsonl*")):
+        try:
+            for route in json_lines(path):
+                agent = route.get("agent")
+                session = route.get("session")
+                mapped = "codex:" + imported[session] if agent == "claude" and isinstance(session, str) and session in imported else f"{agent}:{session}"
+                if allowed_ids is None or mapped in allowed_ids or f"{agent}:{session}" in allowed_ids:
+                    routes.append(route)
+        except (OSError, EOFError, zlib.error, UnicodeDecodeError) as error:
+            errors.append(f"路由记录读取失败：{path.name}：{error}")
+    for route in routes:
+        if not isinstance(route.get("agent", "unknown"), str) or route.get("session") is not None and not isinstance(route.get("session"), str):
+            errors.append("路由记录中的来源或会话ID格式不合法")
+            continue
+        identity = (route.get("agent", "unknown"), route.get("session"))
+        route_groups.setdefault(identity, []).append(route)
+    statistics["route_requests"] = len(routes)
+    statistics["route_dates"] = sorted({str(route.get("time", ""))[:10] for route in routes})
     state = None
     history = None
     try:
@@ -171,7 +176,8 @@ def collect(home=None, allowed_ids=None):
                     turn = replacement["turn"]
                     entry["coverage"] = "本机历史前缀＋当前续聊记录；旧索引落后，按当前记录替换重叠段；不含完整工具输出"
                 entry["saved_turn_status"] = dict(turn) if turn else {}
-                entry["runtime"] = "未核验即时状态；保存轮次：" + (turn["status"] if turn else "未知")
+                turn_status = entry["saved_turn_status"].get("status")
+                entry["runtime"] = "未核验即时状态；保存轮次：" + (turn_status if isinstance(turn_status, str) and turn_status else "未知")
                 add_dialogue(entry, messages)
                 entries[identity] = entry
             except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, OverflowError) as error:
@@ -189,9 +195,12 @@ def collect(home=None, allowed_ids=None):
     statistics["claude_files"] = len(claude_paths)
     statistics["import_duplicates"] = len(imported)
     for path in claude_paths:
+        if path.is_symlink() or path.parent.is_symlink():
+            continue
         identity = "codex:" + imported[path.stem] if path.stem in imported else "claude:" + path.stem
-        if identity.startswith("codex:") and identity in entries:
-            entries[identity]["original_path"] = str(path)
+        if identity.startswith("codex:"):
+            if identity in entries:
+                entries[identity]["original_path"] = str(path)
             continue
         messages = []
         entry = entries.get(identity, {"id": identity, "native_id": path.stem, "source": "Claude Code", "category": "聊天", "title": None, "cwd": "", "aliases": [], "route_evidence": "历史关联记录，路由未证实", "coverage": "本机保存的用户与助手文字；不含完整工具输出"})
@@ -202,7 +211,9 @@ def collect(home=None, allowed_ids=None):
                 if isinstance(record.get("cwd"), str):
                     entry["cwd"] = record["cwd"]
                 if record.get("type") in ("ai-title", "custom-title") and not identity.startswith("codex:"):
-                    entry["title"] = record.get("customTitle") or record.get("aiTitle") or entry.get("title")
+                    candidate_title = record.get("customTitle") if isinstance(record.get("customTitle"), str) else record.get("aiTitle") if isinstance(record.get("aiTitle"), str) else ""
+                    if candidate_title.strip():
+                        entry["title"] = candidate_title
                 if record.get("type") not in ("user", "assistant") or not isinstance(record.get("message"), dict):
                     continue
                 text = text_of(record.get("message", {}).get("content"))

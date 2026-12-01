@@ -109,6 +109,12 @@ class GatewayTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home, patch("activity.read_gateway", return_value=data):
             self.assertEqual(read_activity(set(), home)["statuses"]["claude:one"]["kind"], "running")
 
+    def test_mixed_id_types_match_kept_ids_and_boolean_route_ids_are_ignored(self):
+        data = route_snapshot({**payload([route(1, done=False), {**route(2, done=False), "id": True}]), "ids": ["1", True]})
+        self.assertEqual([item["id"] for item in data["routes"]], ["1"])
+        self.assertEqual(data["ids"], ["1"])
+        self.assertEqual(data["changed_ids"], ["1"])
+
 
 if __name__ == "__main__":
     unittest.main()

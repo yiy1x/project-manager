@@ -1,4 +1,5 @@
 import json
+import math
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -11,7 +12,11 @@ from configuration import source_home
 
 def timestamp(value):
     try:
+        if isinstance(value, bool):
+            return 0
         if isinstance(value, (int, float)):
+            if not math.isfinite(value):
+                return 0
             return value / 1000 if value > 100000000000 else value
         return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
     except (AttributeError, TypeError, ValueError, OverflowError):

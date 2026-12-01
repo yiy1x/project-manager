@@ -50,6 +50,15 @@ const dateText = value => {
   const parsed = validTime(value);
   return parsed ? parsed.toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false }) : "未知";
 };
+function createDraftId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  }
+  return "draft-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 12);
+}
 function bindDisclosure(node, key, preferences, desired) {
   const target = Boolean(desired);
   const changed = Boolean(node.open) !== target;
@@ -575,7 +584,7 @@ function renderTimeline(task) {
   addition.dataset.key = task.id + ":timeline-add";
   addition.append(element("summary", "＋ 补记阶段变化"));
   const form = element("form", undefined, "timeline-form");
-  if (!timelineDrafts.has(task.id)) timelineDrafts.set(task.id, { id: crypto.randomUUID(), kind: "实现", occurred_on: new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" }), focus: "", title: "", detail: "" });
+  if (!timelineDrafts.has(task.id)) timelineDrafts.set(task.id, { id: createDraftId(), kind: "实现", occurred_on: new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" }), focus: "", title: "", detail: "" });
   const draft = timelineDrafts.get(task.id);
   for (const [field, label, tag, limit] of [["title", "节点标题", "input", 80], ["focus", "关注点", "input", 40], ["kind", "节点类型", "select"], ["occurred_on", "发生日期", "input"], ["detail", "变化与结果", "textarea", 1200]]) {
     const wrapper = element("label", label, "timeline-field timeline-field-" + field);
@@ -596,7 +605,9 @@ function renderTimeline(task) {
     if (field === "detail") { input.placeholder = "变化：改走 Responses。\n结果：Read 闭环通过。\n待办：验收 VS Code 面板。"; input.rows = 3; }
     input.required = field !== "focus";
     input.value = draft[field];
-    input.oninput = () => timelineDrafts.set(task.id, { ...timelineDrafts.get(task.id), [field]: input.value, id: crypto.randomUUID() });
+    const updateDraft = () => timelineDrafts.set(task.id, { ...timelineDrafts.get(task.id), [field]: input.value, id: createDraftId() });
+    input.oninput = updateDraft;
+    if (field === "kind" || field === "occurred_on") input.onchange = updateDraft;
     wrapper.append(input);
     form.append(wrapper);
   }
@@ -782,6 +793,7 @@ async function loadCatalog() {
     if (version === catalogVersion) byId("claude-summary").textContent = "检索失败，请点刷新重试；保留的结果可能已过期：" + error.message;
   } finally {
     window.clearTimeout(timeout);
+    if (catalogController === controller) catalogController = null;
   }
 }
 function updateCatalogSummary() {
@@ -821,11 +833,10 @@ function renderCatalog() {
 byId("search").oninput = () => {
   if (!catalogVisible) { taskSearch = byId("search").value; render(); return; }
   ++catalogVersion;
-  if (catalogController) catalogController.abort();
+  if (catalogController) { catalogController.abort(); catalogController = null; }
   window.clearTimeout(catalogTimer);
+  rememberCatalog();
   byId("claude-summary").textContent = "正在检索…";
-  byId("claude-results").replaceChildren();
-  catalogSignature = "";
   catalogTimer = window.setTimeout(() => { catalogTimer = null; loadCatalog(); }, 250);
 };
 for (const button of byId("queues").querySelectorAll("button")) button.onclick = () => {

@@ -59,3 +59,13 @@ class NextStepTests(unittest.TestCase):
             legacy = {"id": "old", "next": "旧的长说明"}
             add_plans(root, [legacy])
             self.assertEqual(legacy, {"id": "old", "next": "旧的长说明"})
+
+    def test_malformed_preset_containers_do_not_crash_add_plans(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            task = {"id": "example", "next": "下一步", "blocker": "待确认"}
+            (root / "next_steps.json").write_text(json.dumps(["bad"]), encoding="utf-8")
+            (root / "confirmations.json").write_text(json.dumps({"tasks": {"example": "bad"}}), encoding="utf-8")
+            add_plans(root, [task])
+            self.assertNotIn("next_plan", task)
+            self.assertNotIn("confirmation_plan", task)

@@ -1344,3 +1344,37 @@ test("报错强制展开system-details在双render异步toggle与切模式后不
   page.node("display-mode").onclick();
   assert.equal(system.open, false);
 });
+
+test("Claude输入新关键词在请求完成前保留旧结果与折叠态，失败仍可见旧列表", async () => {
+  const page = await ready();
+  page.node("claude-button").onclick();
+  page.requests[1].respond(catalogResult());
+  await settle();
+  const resume = page.node("claude-results").querySelectorAll("details").find(node => node.dataset.key === "claude:test");
+  resume.open = true;
+  page.node("search").value = "new-query";
+  page.node("search").oninput();
+  assert.match(page.node("claude-summary").textContent, /正在检索/);
+  assert.match(page.node("claude-results").textContent, /Claude测试/);
+  for (const callback of [...page.timers.values()]) callback();
+  page.requests[2].reject(new Error("timeout"));
+  await settle();
+  assert.match(page.node("claude-summary").textContent, /保留的结果可能已过期/);
+  assert.match(page.node("claude-results").textContent, /Claude测试/);
+});
+
+test("缺少crypto.randomUUID时时间线表单仍可正常渲染并生成合法草稿ID", async () => {
+  const page = harness({});
+  page.context.crypto = {};
+  page.requests[0].respond(snapshot());
+  await settle();
+  const form = page.node("detail").querySelector(".timeline-form");
+  assert.ok(form);
+  const kind = form.querySelectorAll("select")[0];
+  kind.value = "验证";
+  kind.onchange();
+  form.onsubmit({ preventDefault() {} });
+  const submitted = JSON.parse(page.requests[1].options.body);
+  assert.equal(submitted.kind, "验证");
+  assert.match(submitted.id, /^[a-zA-Z0-9_-]{16,80}$/);
+});

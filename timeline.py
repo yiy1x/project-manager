@@ -77,7 +77,9 @@ def for_task(events, task):
             raise ValueError("时间线存在重复节点标识：" + event["id"])
         identities.add(event["id"])
         event = {**event, "evidence": [reference for reference in event.get("evidence", []) if reference["source_id"] in task["source_ids"]]}
+        event["occurred_at"] = event["occurred_at"] if isinstance(event.get("occurred_at"), str) else ""
+        event["recorded_at"] = event["recorded_at"] if isinstance(event.get("recorded_at"), str) else ""
         if not event.get("points"):
-            event["points"] = short_points(event["detail"])
+            event["points"] = short_points(event.get("detail", "") if isinstance(event.get("detail"), str) else "")
         result.append(event)
     return sorted(result, key=lambda event: (event["occurred_at"][:10], event["occurred_at"][10:], event["recorded_at"], event["id"]), reverse=True)

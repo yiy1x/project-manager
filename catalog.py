@@ -28,7 +28,9 @@ def read_session(path):
         if isinstance(record.get("cwd"), str):
             cwd = record["cwd"]
         if record.get("type") in ("custom-title", "ai-title"):
-            title = record.get("customTitle") or record.get("aiTitle") or title
+            candidate_title = record.get("customTitle") if isinstance(record.get("customTitle"), str) else record.get("aiTitle") if isinstance(record.get("aiTitle"), str) else ""
+            if candidate_title.strip():
+                title = candidate_title
         if record.get("type") not in ("user", "assistant") or not isinstance(record.get("message"), dict):
             continue
         text = text_of(record["message"].get("content"))
